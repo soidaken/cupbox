@@ -432,6 +432,17 @@ type Image struct {
 	// PixVersion is the version Pix holds.
 	Scene      *Scene
 	PixVersion uint64
+	// Texture, when set, is what the image shows: an ID3D11Texture2D of
+	// W×H opaque BGRA or RGBA pixels on the shared device (package
+	// d3d11/device), which its owner draws into, as a video decoder does,
+	// and Pix is empty. The Direct3D 11 renderer samples it as it is;
+	// renderers without it draw nothing for the image.
+	Texture uintptr
+}
+
+// NewTextureImage returns a w×h image showing tex (Image.Texture).
+func NewTextureImage(w, h int, tex uintptr) *Image {
+	return &Image{id: lastImageID.Add(1), version: 1, W: w, H: h, Texture: tex}
 }
 
 // NewCanvas returns a w×h image that renderers draw from a scene of its

@@ -336,7 +336,7 @@ func newRenderer(hwnd uintptr, composed bool) (*Renderer, error) {
 	}
 	r := &Renderer{hwnd: hwnd, composed: composed, images: map[uint64]*texture{}}
 	var err error
-	if r.device, r.ctx, r.warp, err = device.New(); err != nil {
+	if r.device, r.ctx, r.warp, err = device.Shared(); err != nil {
 		return nil, err
 	}
 	if err := r.init(); err != nil {
@@ -701,6 +701,9 @@ func (r *Renderer) imageView(img *scene.Image) uintptr {
 		}
 		return 0
 	}
+	if img.Texture != 0 {
+		return r.textureView(img)
+	}
 	t := r.images[img.ID()]
 	if t == nil {
 		t = &texture{}
@@ -718,6 +721,33 @@ func (r *Renderer) imageView(img *scene.Image) uintptr {
 		call(r.ctx, ctxUpdateSubresource, t.tex, 0, 0, uintptr(unsafe.Pointer(&img.Pix[0])), uintptr(img.W*4), 0)
 		t.ver = img.Version()
 	}
+	t.lastFrame = r.frame
+	return t.srv
+}
+
+// textureView returns the view of an image that shows a texture of its
+// owner's (scene.Image.Texture). The renderer holds a reference to the
+// texture with its view, which it frees as any image's: the owner may
+// release its own meanwhile.
+func (r *Renderer) textureView(img *scene.Image) uintptr {
+	t := r.images[img.ID()]
+	if t == nil || t.tex != img.Texture {
+		if t == nil {
+			t = &texture{}
+			r.images[img.ID()] = t
+		}
+		free(&t.srv)
+		free(&t.tex)
+		call(img.Texture, 1) // AddRef
+		t.tex = img.Texture
+		if hr := call(r.device, devCreateShaderResourceView, t.tex, 0, uintptr(unsafe.Pointer(&t.srv))); failed(hr) {
+			free(&t.tex)
+			delete(r.images, img.ID())
+			return 0
+		}
+		t.w, t.h = img.W, img.H
+	}
+	t.ver = img.Version()
 	t.lastFrame = r.frame
 	return t.srv
 }

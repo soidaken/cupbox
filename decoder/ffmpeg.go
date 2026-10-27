@@ -3,9 +3,13 @@ package decoder
 /*
 #cgo CFLAGS: -I${SRCDIR}/../.tools/ffmpeg-min/include
 #cgo LDFLAGS: -L${SRCDIR}/../.tools/ffmpeg-min/lib -lavformat -lavcodec -lavutil -lswscale -lswresample
+#define COBJMACROS
+#include <d3d11.h>
+#include <libavutil/hwcontext_d3d11va.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
 #include <stdlib.h>
@@ -23,7 +27,7 @@ typedef struct {
     AVCodecContext  *cc;
     const AVCodec   *dec;
     struct SwsContext *sws;
-    int swsFormat;
+    int swsFormat, swsBT709, swsFull; // what sws converts from
     AVPacket *pkt;
     AVFrame  *frm;
     AVFrame  *swfrm; // the device's frame, copied back to memory
@@ -32,6 +36,18 @@ typedef struct {
     int codecID, profile;
     int hw;        // frames come from the D3D11VA device
     int hwFails;   // transfers that failed since the last open
+
+    // Zero copy: on the renderer's device (cd_set_device), the pictures
+    // never leave it. Decoding keeps the device's frame in held, and
+    // cd_present has the video processor draw it, as BGRA, into out, the
+    // texture the renderer samples.
+    int zc;
+    AVFrame *held;
+    ID3D11Texture2D *out;
+    ID3D11VideoProcessorEnumerator *vpe;
+    ID3D11VideoProcessor *vp;
+    ID3D11VideoProcessorOutputView *ov;
+    int vpW, vpH; // the input size vp was made for
     int64_t durationMs;
     double fps;
     int64_t videoBitRate, audioBitRate;
@@ -53,6 +69,7 @@ typedef struct {
 
 // cd_seek moves the picture, flushing what the decoders held.
 static int cd_seek(cd_t *c, int64_t ms);
+static void cd_release_zc(cd_t *c);
 
 static void cd_clear_subs(cd_t *c) {
     for (int i = 0; i < c->subCount; i++) {
@@ -64,17 +81,47 @@ static void cd_clear_subs(cd_t *c) {
     c->subCount = 0;
 }
 
+// cd_device is the renderer's Direct3D 11 device, when Go was given it
+// before the first stream opened.
+static ID3D11Device *cd_device;
+
+static void cd_set_device(uintptr_t d) {
+    if (cd_device || !d) return;
+    cd_device = (ID3D11Device *)d;
+    ID3D11Device_AddRef(cd_device);
+}
+
 // cd_hw_device returns the D3D11VA device this process decodes on, or NULL
-// when the machine has none. It is made once and shared by every stream.
+// when the machine has none. It is made once and shared by every stream:
+// on the renderer's device when there is one, so that its textures are
+// the renderer's to sample; FFmpeg's own otherwise.
+static int cd_on_renderer; // the device below is cd_device
+
 static AVBufferRef *cd_hw_device(void) {
     static AVBufferRef *dev;
     static int tried;
     if (!tried) {
         tried = 1;
-        if (av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_D3D11VA, NULL, NULL, 0) < 0) dev = NULL;
+        if (cd_device) {
+            dev = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+            if (dev) {
+                AVD3D11VADeviceContext *h = ((AVHWDeviceContext *)dev->data)->hwctx;
+                h->device = cd_device;
+                ID3D11Device_AddRef(cd_device);
+                // Fails for a device made without video support.
+                if (av_hwdevice_ctx_init(dev) < 0) av_buffer_unref(&dev);
+            }
+            cd_on_renderer = dev != NULL;
+        } else if (av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_D3D11VA, NULL, NULL, 0) < 0) {
+            dev = NULL;
+        }
     }
     return dev;
 }
+
+// cd_zero_copy reports whether pictures can stay on the device: decoding
+// on the renderer's, not on one FFmpeg made before it was given.
+static int cd_zero_copy(void) { return cd_hw_device() && cd_on_renderer; }
 
 // cd_hw_limits returns the largest picture the device decodes, zero for
 // what it does not say. Old integrated GPUs stop well below 4K.
@@ -123,6 +170,8 @@ static int cd_open_codec(cd_t *c, int hw) {
         c->cc->hw_device_ctx = av_buffer_ref(cd_hw_device());
         if (!c->cc->hw_device_ctx) return AVERROR_EXTERNAL;
         c->cc->get_format = cd_get_format;
+        // The frame held for cd_present keeps a surface of the pool.
+        if (cd_zero_copy()) c->cc->extra_hw_frames = 2;
     }
     c->cc->thread_count = 8; // enough for 1080p, and far less memory than one per core
     c->cc->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
@@ -132,10 +181,189 @@ static int cd_open_codec(cd_t *c, int hw) {
     return e;
 }
 
+// cd_bt709 reports whether f's colors are BT.709's: as the stream says, and
+// for HD that says nothing, as players take it. Both paths convert by it,
+// so a stream that falls back to the CPU keeps its colors.
+static int cd_bt709(const AVFrame *f) {
+    switch (f->colorspace) {
+    case AVCOL_SPC_BT709:
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+        return 1;
+    case AVCOL_SPC_UNSPECIFIED:
+        return f->height >= 720;
+    default:
+        return 0;
+    }
+}
+
+// cd_d3d returns FFmpeg's view of the device: the device, its contexts and
+// the lock its decoding threads hold over them.
+static AVD3D11VADeviceContext *cd_d3d(void) {
+    return ((AVHWDeviceContext *)cd_hw_device()->data)->hwctx;
+}
+
+static void cd_release_vp(cd_t *c) {
+    if (c->ov) { ID3D11VideoProcessorOutputView_Release(c->ov); c->ov = NULL; }
+    if (c->vp) { ID3D11VideoProcessor_Release(c->vp); c->vp = NULL; }
+    if (c->vpe) { ID3D11VideoProcessorEnumerator_Release(c->vpe); c->vpe = NULL; }
+    c->vpW = c->vpH = 0;
+}
+
+// cd_release_zc lets go of the zero-copy path: the renderer keeps its own
+// reference to out for as long as it shows it.
+static void cd_release_zc(cd_t *c) {
+    cd_release_vp(c);
+    if (c->held) av_frame_free(&c->held);
+    if (c->out) { ID3D11Texture2D_Release(c->out); c->out = NULL; }
+    c->zc = 0;
+}
+
+// cd_make_out makes the texture the pictures are drawn into, the stream's
+// size in BGRA, which the video processor draws and the renderer samples.
+static int cd_make_out(cd_t *c) {
+    D3D11_TEXTURE2D_DESC d = {0};
+    d.Width = c->width;
+    d.Height = c->height;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    c->held = av_frame_alloc();
+    if (!c->held) return -1;
+    return FAILED(ID3D11Device_CreateTexture2D(cd_device, &d, NULL, &c->out)) ? -1 : 0;
+}
+
+// cd_make_vp makes the video processor for pictures of w×h, drawing them
+// into out at its size.
+static int cd_make_vp(cd_t *c, AVD3D11VADeviceContext *h, int w, int h_, DXGI_FORMAT in, char *err, int errlen) {
+    cd_release_vp(c);
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd = {0};
+    cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cd.InputWidth = w;
+    cd.InputHeight = h_;
+    cd.OutputWidth = c->width;
+    cd.OutputHeight = c->height;
+    cd.InputFrameRate.Numerator = cd.OutputFrameRate.Numerator = 30;
+    cd.InputFrameRate.Denominator = cd.OutputFrameRate.Denominator = 1;
+    cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(h->video_device, &cd, &c->vpe);
+    if (FAILED(hr)) { snprintf(err, errlen, "no video processor (0x%08lx)", (unsigned long)hr); return -1; }
+    UINT flags = 0;
+    if (FAILED(ID3D11VideoProcessorEnumerator_CheckVideoProcessorFormat(c->vpe, in, &flags)) ||
+        !(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
+        snprintf(err, errlen, "the video processor does not take format %d", (int)in);
+        cd_release_vp(c);
+        return -1;
+    }
+    hr = ID3D11VideoDevice_CreateVideoProcessor(h->video_device, c->vpe, 0, &c->vp);
+    if (FAILED(hr)) { snprintf(err, errlen, "no video processor (0x%08lx)", (unsigned long)hr); cd_release_vp(c); return -1; }
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC od = {0};
+    od.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(h->video_device, (ID3D11Resource *)c->out, c->vpe, &od, &c->ov);
+    if (FAILED(hr)) { snprintf(err, errlen, "no output view (0x%08lx)", (unsigned long)hr); cd_release_vp(c); return -1; }
+    // Video stays at its own rate: no frames made up between them.
+    ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(h->video_context, c->vp, 0, FALSE);
+    c->vpW = w;
+    c->vpH = h_;
+    return 0;
+}
+
+// cd_present draws the frame decoded last into out, converting it to RGB
+// on the GPU, and lets go of the decoder's surface. 0 = drawn, -2 = the
+// device could not (err set).
+static int cd_present(cd_t *c, char *err, int errlen) {
+    AVFrame *f = c->held;
+    if (!c->zc || !f || !f->buf[0]) { snprintf(err, errlen, "no picture held"); return -2; }
+    if (f->format != AV_PIX_FMT_D3D11) { snprintf(err, errlen, "the driver decoded this stream in memory"); return -2; }
+    AVD3D11VADeviceContext *h = cd_d3d();
+    ID3D11Texture2D *tex = (ID3D11Texture2D *)f->data[0];
+    UINT slice = (UINT)(intptr_t)f->data[1];
+    D3D11_TEXTURE2D_DESC td;
+    ID3D11Texture2D_GetDesc(tex, &td);
+    int rc = 0;
+    h->lock(h->lock_ctx);
+    if ((!c->vp || c->vpW != f->width || c->vpH != f->height) &&
+        cd_make_vp(c, h, f->width, f->height, td.Format, err, errlen) < 0) {
+        rc = -2;
+        goto done;
+    }
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id = {0};
+    id.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    id.Texture2D.ArraySlice = slice;
+    ID3D11VideoProcessorInputView *iv = NULL;
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(h->video_device, (ID3D11Resource *)tex, c->vpe, &id, &iv);
+    if (FAILED(hr)) { snprintf(err, errlen, "no input view (0x%08lx)", (unsigned long)hr); rc = -2; goto done; }
+    // The stream's matrix (cd_bt709) and range. Full-range RGB out.
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE in = {0};
+    in.YCbCr_Matrix = cd_bt709(f) ? 1 : 0;
+    in.Nominal_Range = f->color_range == AVCOL_RANGE_JPEG ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+                                                          : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    ID3D11VideoContext_VideoProcessorSetStreamColorSpace(h->video_context, c->vp, 0, &in);
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE out = {0};
+    ID3D11VideoContext_VideoProcessorSetOutputColorSpace(h->video_context, c->vp, &out);
+    ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(h->video_context, c->vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    // The surface is padded past the picture (1080 rows in 1088).
+    RECT src = {0, 0, f->width, f->height};
+    ID3D11VideoContext_VideoProcessorSetStreamSourceRect(h->video_context, c->vp, 0, TRUE, &src);
+    RECT dst = {0, 0, c->width, c->height};
+    ID3D11VideoContext_VideoProcessorSetStreamDestRect(h->video_context, c->vp, 0, TRUE, &dst);
+    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(h->video_context, c->vp, TRUE, &dst);
+    D3D11_VIDEO_PROCESSOR_STREAM s = {0};
+    s.Enable = TRUE;
+    s.pInputSurface = iv;
+    hr = ID3D11VideoContext_VideoProcessorBlt(h->video_context, c->vp, c->ov, 0, 1, &s);
+    ID3D11VideoProcessorInputView_Release(iv);
+    if (FAILED(hr)) { snprintf(err, errlen, "the video processor failed (0x%08lx)", (unsigned long)hr); rc = -2; }
+done:
+    h->unlock(h->lock_ctx);
+    // The draw is queued before anything later decoded into the surface.
+    av_frame_unref(c->held);
+    return rc;
+}
+
+// cd_snapshot copies the picture in out to dst as RGBA, waiting for the
+// GPU: for the rare picture the CPU needs, as the one under the end screen.
+static int cd_snapshot(cd_t *c, uint8_t *dst) {
+    if (!c->out) return -1;
+    AVD3D11VADeviceContext *h = cd_d3d();
+    D3D11_TEXTURE2D_DESC d;
+    ID3D11Texture2D_GetDesc(c->out, &d);
+    d.Usage = D3D11_USAGE_STAGING;
+    d.BindFlags = 0;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D *st = NULL;
+    if (FAILED(ID3D11Device_CreateTexture2D(cd_device, &d, NULL, &st))) return -1;
+    int rc = -1;
+    h->lock(h->lock_ctx);
+    ID3D11DeviceContext_CopyResource(h->device_context, (ID3D11Resource *)st, (ID3D11Resource *)c->out);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(ID3D11DeviceContext_Map(h->device_context, (ID3D11Resource *)st, 0, D3D11_MAP_READ, 0, &m))) {
+        for (UINT y = 0; y < d.Height; y++) {
+            const uint8_t *s = (const uint8_t *)m.pData + (size_t)y * m.RowPitch;
+            uint8_t *o = dst + (size_t)y * d.Width * 4;
+            for (UINT x = 0; x < d.Width; x++, s += 4, o += 4) {
+                o[0] = s[2]; o[1] = s[1]; o[2] = s[0]; o[3] = 255;
+            }
+        }
+        ID3D11DeviceContext_Unmap(h->device_context, (ID3D11Resource *)st, 0);
+        rc = 0;
+    }
+    h->unlock(h->lock_ctx);
+    ID3D11Texture2D_Release(st);
+    return rc;
+}
+
+static int cd_zc(cd_t *c) { return c->zc; }
+static uintptr_t cd_out(cd_t *c) { return (uintptr_t)c->out; }
+
 // cd_switch_cpu gives up on the device for this file and continues on the
 // CPU at ms, so that a picture that will not come never stalls playback.
 static int cd_switch_cpu(cd_t *c, int64_t ms) {
     goHWFailed(c->codecID, c->profile, c->width, c->height);
+    cd_release_zc(c);
     int e = cd_open_codec(c, 0);
     if (e < 0) return e;
     if (c->swfrm) av_frame_free(&c->swfrm);
@@ -270,6 +498,7 @@ static void cd_decode_sub(cd_t *c, AVPacket *pkt) {
 
 static void cd_close(cd_t *c) {
     cd_clear_subs(c);
+    cd_release_zc(c);
     if (c->sc) avcodec_free_context(&c->sc);
     if (c->sws) sws_freeContext(c->sws);
     if (c->swfrm) av_frame_free(&c->swfrm);
@@ -323,6 +552,12 @@ static int cd_open(const char *path, int wantHW, cd_t **out, char *err, int errl
     if (e < 0) { av_strerror(e, err, errlen); cd_close(c); return -1; }
     c->width = c->cc->width;
     c->height = c->cc->height;
+    // On the renderer's device the pictures stay there. Without a texture
+    // to draw them into, they are copied back as they would be otherwise.
+    if (c->hw && cd_zero_copy()) {
+        if (cd_make_out(c) == 0) c->zc = 1;
+        else cd_release_zc(c);
+    }
     if (c->fc->duration > 0) c->durationMs = c->fc->duration / (AV_TIME_BASE / 1000);
     if (st->duration > 0) c->durationMs = av_rescale_q(st->duration, st->time_base, (AVRational){1, 1000});
     AVRational fr = st->avg_frame_rate;
@@ -370,12 +605,26 @@ static int cd_to_rgba(cd_t *c, AVFrame *frm, uint8_t *dst, char *err, int errlen
         if (e < 0) { av_strerror(e, err, errlen); return -1; }
         src = c->swfrm;
     }
-    if (!c->sws || c->swsFormat != src->format) {
+    // The device's frame carries the colors; its copy in memory may not.
+    int bt709 = cd_bt709(frm);
+    int full = frm->color_range == AVCOL_RANGE_JPEG;
+    if (!c->sws || c->swsFormat != src->format || c->swsBT709 != bt709 || c->swsFull != full) {
         if (c->sws) sws_freeContext(c->sws);
         c->sws = sws_getContext(src->width, src->height, src->format,
             src->width, src->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
         c->swsFormat = src->format;
         if (!c->sws) { snprintf(err, errlen, "cannot convert"); return -1; }
+        // swscale takes BT.601 for everything unless told; the J formats
+        // are full range whatever the frame says.
+        const AVPixFmtDescriptor *pd = av_pix_fmt_desc_get(src->format);
+        if (pd && !(pd->flags & AV_PIX_FMT_FLAG_RGB)) {
+            int srcFull = full || src->format == AV_PIX_FMT_YUVJ420P || src->format == AV_PIX_FMT_YUVJ422P ||
+                src->format == AV_PIX_FMT_YUVJ444P;
+            sws_setColorspaceDetails(c->sws, sws_getCoefficients(bt709 ? SWS_CS_ITU709 : SWS_CS_ITU601), srcFull,
+                sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+        }
+        c->swsBT709 = bt709;
+        c->swsFull = full;
     }
     uint8_t *d[4] = { dst, NULL, NULL, NULL };
     int ds[4] = { src->width * 4, 0, 0, 0 };
@@ -385,9 +634,10 @@ static int cd_to_rgba(cd_t *c, AVFrame *frm, uint8_t *dst, char *err, int errlen
 
 // cd_next decodes the next frame at or after minMs into dst, decoding and
 // dropping the frames before it without converting them, as an accurate
-// seek does. 1 = frame (ptsMs set), 0 = EOF, -2 = the device could not
-// hand its frame over (err set), -1 = error (err set).
-static int cd_next(cd_t *c, uint8_t *dst, int64_t *ptsMs, int64_t minMs, char *err, int errlen) {
+// seek does. With keep, on the zero-copy path, the frame stays on the
+// device for cd_present instead. 1 = frame (ptsMs set), 0 = EOF, -2 = the
+// device could not hand its frame over (err set), -1 = error (err set).
+static int cd_next(cd_t *c, uint8_t *dst, int keep, int64_t *ptsMs, int64_t minMs, char *err, int errlen) {
     for (;;) {
         if (!c->draining) {
             int r = av_read_frame(c->fc, c->pkt);
@@ -416,6 +666,11 @@ static int cd_next(cd_t *c, uint8_t *dst, int64_t *ptsMs, int64_t minMs, char *e
             if (ts != AV_NOPTS_VALUE) ms = av_rescale_q(ts, st->time_base, (AVRational){1, 1000});
             if (ms < minMs) { av_frame_unref(c->frm); continue; }
             *ptsMs = ms;
+            if (keep && c->zc) {
+                av_frame_unref(c->held);
+                av_frame_move_ref(c->held, c->frm);
+                return 1;
+            }
             if (dst && cd_to_rgba(c, c->frm, dst, err, errlen) < 0) {
                 av_frame_unref(c->frm);
                 return -2;
@@ -510,6 +765,7 @@ static void cd_sub_take(cd_t *c, int n) {
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"time"
 	"unsafe"
@@ -517,9 +773,13 @@ import (
 
 // Decoder decodes the video track of a file, one frame at a time.
 type Decoder struct {
-	c        *C.cd_t
-	info     Info
-	buf      []byte
+	c    *C.cd_t
+	info Info
+	// bufs are the two buffers frames are decoded into on the CPU: the
+	// one shown, which a renderer may still read from, and the other.
+	bufs     [2][]byte
+	shown    int // the buffer shown
+	into     int // the buffer the frame decoded last is in
 	frame    Frame
 	errbuf   [256]C.char
 	lastPTS  time.Duration // where playback has reached, to resume after a fallback
@@ -556,11 +816,16 @@ func Open(path string) (*Decoder, Info, error) {
 		AudioBitRate: int64(c.audioBitRate),
 		HasAudio:     c.hasAudio != 0,
 	}
-	d.buf = make([]byte, d.info.Width*d.info.Height*4)
-	d.frame.RGBA = d.buf
+	for i := range d.bufs {
+		d.bufs[i] = make([]byte, d.info.Width*d.info.Height*4)
+	}
 	if C.cd_hw(c) != 0 {
 		d.info.HW = "d3d11va"
-		Note(fmt.Sprintf("decoding with d3d11va (%dx%d)", d.info.Width, d.info.Height))
+		how := "copying pictures back"
+		if d.GPU() {
+			how = "pictures stay on the GPU"
+		}
+		Note(fmt.Sprintf("decoding with d3d11va (%dx%d), %s", d.info.Width, d.info.Height, how))
 	}
 	d.firstOne = true
 	return d, d.info, nil
@@ -572,12 +837,30 @@ func (d *Decoder) Info() Info { return d.info }
 // HW reports whether this decoder's pictures come from the device.
 func (d *Decoder) HW() bool { return d.c != nil && C.cd_hw(d.c) != 0 }
 
-// Pixels returns the buffer Next fills with RGBA bytes, so that a caller
-// that draws straight from it copies no picture.
-func (d *Decoder) Pixels() []byte { return d.buf }
+// SetDevice has the decoder decode on dev, the ID3D11Device a renderer
+// draws with, made with video support, so that the pictures never leave
+// the GPU: Next keeps each on the device, and Show draws it into Texture,
+// which the renderer samples. Call it before the first Open; without it,
+// or on a device that cannot decode, pictures come back to memory.
+func SetDevice(dev uintptr) {
+	if dev != 0 {
+		C.cd_set_device(C.uintptr_t(dev))
+		hwPreferred = true
+	}
+}
 
-// Next decodes the next frame. It returns ErrEOF at the end. The returned
-// frame's bytes are reused by the next call.
+// GPU reports whether this decoder's pictures stay on the GPU (SetDevice):
+// frames then carry no RGBA, and Show draws them into Texture. It turns
+// false if playback falls back to the CPU.
+func (d *Decoder) GPU() bool { return d.c != nil && C.cd_zc(d.c) != 0 }
+
+// Texture returns the ID3D11Texture2D that Show draws the pictures into,
+// of Info's size in BGRA, while GPU reports true.
+func (d *Decoder) Texture() uintptr { return uintptr(C.cd_out(d.c)) }
+
+// Next decodes the next frame. It returns ErrEOF at the end. The frame is
+// the decoder's until Show: the next call to Next replaces it, but never
+// overwrites the frame shown last.
 func (d *Decoder) Next() (*Frame, error) {
 	return d.decode(-1)
 }
@@ -602,7 +885,7 @@ func (d *Decoder) FrameBefore(t time.Duration) (*Frame, error) {
 	previous := time.Duration(0)
 	for {
 		var pts C.int64_t
-		rc := C.cd_next(d.c, nil, &pts, -1, &d.errbuf[0], C.int(len(d.errbuf)))
+		rc := C.cd_next(d.c, nil, 0, &pts, -1, &d.errbuf[0], C.int(len(d.errbuf)))
 		if rc < 0 {
 			return nil, fmt.Errorf("decoder: %s", C.GoString(&d.errbuf[0]))
 		}
@@ -625,11 +908,18 @@ func (d *Decoder) decode(minMs C.int64_t) (*Frame, error) {
 	for {
 		start := time.Now()
 		var pts C.int64_t
-		rc := C.cd_next(d.c, (*C.uint8_t)(unsafe.Pointer(&d.buf[0])), &pts, minMs, &d.errbuf[0], C.int(len(d.errbuf)))
+		// Into the buffer not shown, which a renderer may be reading.
+		d.into = 1 - d.shown
+		buf := d.bufs[d.into]
+		rc := C.cd_next(d.c, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.cd_zc(d.c), &pts, minMs, &d.errbuf[0], C.int(len(d.errbuf)))
 		elapsed := time.Since(start)
 		if rc == 1 {
 			d.firstOne = false
 			d.hwFails = 0
+			d.frame.RGBA = buf
+			if d.GPU() {
+				d.frame.RGBA = nil
+			}
 			d.frame.PTS = time.Duration(pts) * time.Millisecond
 			d.lastPTS = d.frame.PTS
 			return &d.frame, nil
@@ -658,6 +948,43 @@ func (d *Decoder) decode(minMs C.int64_t) (*Frame, error) {
 		}
 		return nil, fmt.Errorf("decoder: %s", C.GoString(&d.errbuf[0]))
 	}
+}
+
+// Show makes f, the frame Next returned last, the one shown. On the GPU it
+// draws f into Texture; on the CPU it keeps f's bytes until another frame
+// is shown. A device that cannot draw f moves the stream to the CPU, which
+// decodes it again at the next Next, and Show returns the error.
+func (d *Decoder) Show(f *Frame) error {
+	if f != &d.frame {
+		return errors.New("decoder: not this decoder's frame")
+	}
+	if !d.GPU() {
+		d.shown = d.into
+		return nil
+	}
+	if rc := C.cd_present(d.c, &d.errbuf[0], C.int(len(d.errbuf))); rc < 0 {
+		why := C.GoString(&d.errbuf[0])
+		d.lastPTS = f.PTS
+		if err := d.fallBack(why); err != nil {
+			return err
+		}
+		return fmt.Errorf("decoder: %s", why)
+	}
+	return nil
+}
+
+// Snapshot returns a copy of the frame shown last as RGBA bytes, for the
+// CPU to work on; on the GPU it waits for the picture to be copied back.
+func (d *Decoder) Snapshot() ([]byte, error) {
+	out := make([]byte, d.info.Width*d.info.Height*4)
+	if d.GPU() {
+		if C.cd_snapshot(d.c, (*C.uint8_t)(unsafe.Pointer(&out[0]))) < 0 {
+			return nil, errors.New("decoder: cannot read the picture back")
+		}
+		return out, nil
+	}
+	copy(out, d.bufs[d.shown])
+	return out, nil
 }
 
 // switchCPU moves the stream to the CPU at the frame last shown, so that a

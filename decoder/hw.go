@@ -48,18 +48,17 @@ var (
 	hwBad = map[hwStream]bool{}
 )
 
-// hwPreferred is whether playback uses the device by itself. Measured with
-// our own decoder on an RTX 3060, copying every picture back to the memory
-// the renderer reads from costs more than decoding on the CPU: 1080p 1.0 ->
-// 8.6 ms a frame, 4K 4.1 -> 39 ms. Until the pictures stay on the device
-// (docs/DESIGN.md), the automatic path decodes on the CPU; CUPBOX_HW=on
-// still asks for the device, and a driver that cannot decode a file falls
-// back to the CPU either way.
-const hwPreferred = false
+// hwPreferred is whether playback uses the device by itself: only when it
+// decodes on the renderer's device (SetDevice), where the pictures stay on
+// the GPU. Copying every picture back to memory instead costs more than
+// decoding on the CPU, measured on an RTX 3060: 1080p 1.0 -> 8.6 ms a
+// frame, 4K 4.1 -> 39 ms. CUPBOX_HW=on still asks for the device either
+// way, and a driver that cannot decode a file falls back to the CPU.
+var hwPreferred bool
 
 // hwMightBeUsed reports whether asking for the device is worth the startup
-// cost at all: the automatic path does not need one while it decodes on the
-// CPU, and creating a device takes about 150ms.
+// cost at all: without the renderer's device the automatic path decodes on
+// the CPU, and creating FFmpeg's own device takes about 150ms.
 func hwMightBeUsed() bool {
 	mode := hwFromEnv()
 	return mode == hwOn || (mode == hwAuto && hwPreferred)
@@ -115,7 +114,7 @@ func goHWAllowed(codec, profile, width, height, maxWidth, maxHeight C.int) C.int
 	}
 	if mode == hwAuto {
 		hwOnce.Do(func() {
-			Note("the device could decode this, but copying its pictures back is slower than the CPU; CUPBOX_HW=on tries it")
+			Note("the device could decode this, but without the renderer's device its pictures would be copied back, slower than the CPU; CUPBOX_HW=on tries it")
 		})
 	}
 	return 0

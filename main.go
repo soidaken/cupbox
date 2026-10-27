@@ -74,6 +74,7 @@ func main() {
 	} else {
 		path := os.Args[1]
 		decoder.Note = func(s string) { logf_("hw: %s", s) }
+		useGPUDevice()
 		logf_("startup: opening video %q", path)
 		dec, info, err := decoder.Open(path)
 		logf_("startup: video open at %v", time.Since(t0))
@@ -86,12 +87,7 @@ func main() {
 			fail(err.Error())
 		}
 		p = &player{dec: dec, info: info, sourcePath: path, volume: 1, in: newInput()}
-		p.img = &image.RGBA{
-			Pix:    dec.Pixels(),
-			Stride: info.Width * 4,
-			Rect:   image.Rect(0, 0, info.Width, info.Height),
-		}
-		p.bm = ui.NewBitmap(p.img)
+		p.newPicture()
 		logf_("startup: decoding first picture")
 
 		// Decode the first frame before the window exists: it shows the
@@ -101,8 +97,8 @@ func main() {
 			fail("cannot decode: " + err.Error())
 		} else {
 			p.shownPTS = f.PTS
+			p.show(f)
 		}
-		p.bm.Update(p.img)
 		logf_("startup: first picture decoded at %v", time.Since(t0))
 
 		logf_("startup: loading subtitles")
@@ -322,9 +318,11 @@ type player struct {
 
 	dec      *decoder.Decoder
 	info     decoder.Info
-	img      *image.RGBA
-	bm       *ui.Bitmap
-	endingBM *ui.Bitmap // cached blurred last frame, only used on the ending screen
+	img      *image.RGBA // the frame shown, when the CPU decodes
+	bm       *ui.Bitmap  // the picture shown: cpuBm or gpuBm
+	cpuBm    *ui.Bitmap  // shows img
+	gpuBm    *ui.Bitmap  // shows the decoder's texture, when the pictures stay on the GPU
+	endingBM *ui.Bitmap  // cached blurred last frame, only used on the ending screen
 	ad       *decoder.Audio
 	ap       *audio.Player
 	win      *mygo.Window
@@ -683,17 +681,14 @@ func (p *player) requestOpen(path string) {
 // load replaces the current video on the UI thread after the new first
 // frame is decoded successfully.
 func (p *player) load(path string) {
+	useGPUDevice()
 	dec, info, err := decoder.Open(path)
-	var firstPTS time.Duration
+	var first *decoder.Frame
 	if errors.Is(err, decoder.ErrNoVideo) || (err == nil && (info.Width == 0 || info.Height == 0)) {
 		return // audio only: dropped files with no picture are ignored
 	}
 	if err == nil {
-		if f, derr := dec.Next(); derr != nil {
-			err = derr
-		} else {
-			firstPTS = f.PTS
-		}
+		first, err = dec.Next()
 	}
 	if err != nil {
 		if dec != nil {
@@ -715,7 +710,7 @@ func (p *player) load(path string) {
 		p.ad.Close()
 	}
 	p.dec, p.info, p.ad, p.ap = dec, info, nil, nil
-	p.shownPTS = firstPTS
+	p.shownPTS = first.PTS
 	p.sourcePath = path
 	p.subs = loadSubtitles(path)
 	p.subStyle = parseASSHeader(dec.SubtitleHeader())
@@ -726,13 +721,8 @@ func (p *player) load(path string) {
 		p.ap = audio.NewPlayer(ad)
 		p.ap.Play()
 	}
-	p.img = &image.RGBA{
-		Pix:    dec.Pixels(),
-		Stride: info.Width * 4,
-		Rect:   image.Rect(0, 0, info.Width, info.Height),
-	}
-	p.bm = ui.NewBitmap(p.img)
-	p.bm.Update(p.img)
+	p.newPicture()
+	p.show(first)
 	p.empty = false
 	p.endingBM = nil
 	p.base, p.started = 0, time.Now()
@@ -804,8 +794,8 @@ func (p *player) seekTo(t time.Duration) {
 		if f != nil {
 			landed = f.PTS
 			p.shownPTS = f.PTS
+			p.show(f)
 		}
-		p.bm.Update(p.img)
 		p.shown++
 	}
 	if p.ap != nil {
@@ -871,12 +861,65 @@ func (p *player) stepFrame(backward bool) {
 		return
 	}
 	p.shownPTS, p.base = f.PTS, f.PTS
-	p.bm.Update(p.img)
+	p.show(f)
 	p.shown++
 	if p.ap != nil {
 		p.ap.Seek(f.PTS)
 	}
 	logf_("frame step backward=%t %v -> %v paused=%t", backward, from, f.PTS, p.paused)
+}
+
+// gpuDevice gives the decoder the device windows draw with, once.
+var gpuDevice sync.Once
+
+// useGPUDevice has the decoder decode on the Direct3D 11 device windows draw
+// with, so that hardware-decoded pictures stay on the GPU. Made before the
+// first window, it is the device the window's renderer takes up after.
+// The process keeps its reference for as long as it lives.
+func useGPUDevice() {
+	gpuDevice.Do(func() {
+		dev, err := ui.D3D11Device()
+		if err != nil {
+			logf_("hw: no GPU device to decode on: %v", err)
+			return
+		}
+		decoder.SetDevice(dev)
+		logf_("startup: GPU device ready at %v", time.Since(t0))
+	})
+}
+
+// newPicture readies the bitmaps for a video of p.info's size, which the
+// first show makes.
+func (p *player) newPicture() {
+	p.img = &image.RGBA{Stride: p.info.Width * 4, Rect: image.Rect(0, 0, p.info.Width, p.info.Height)}
+	p.cpuBm, p.gpuBm = nil, nil
+}
+
+// show puts f, the frame the decoder returned last, on screen: drawn into
+// the decoder's texture on the GPU, or its bytes on the CPU. A device that
+// fails moves the stream to the CPU, which decodes the frame again, and
+// show reports false.
+func (p *player) show(f *decoder.Frame) bool {
+	if err := p.dec.Show(f); err != nil {
+		logf_("hw: %v", err)
+		return false
+	}
+	if p.dec.GPU() {
+		if p.gpuBm == nil {
+			p.gpuBm = ui.NewTextureBitmap(p.info.Width, p.info.Height, p.dec.Texture())
+		}
+		p.gpuBm.TextureChanged()
+		p.bm = p.gpuBm
+		return true
+	}
+	p.img.Pix = f.RGBA
+	if p.cpuBm == nil {
+		p.cpuBm = ui.NewBitmap(p.img)
+	} else {
+		p.cpuBm.Update(p.img)
+	}
+	p.bm = p.cpuBm
+	return true
 }
 
 // pump shows decoded frames while they are due at pos.
@@ -900,7 +943,10 @@ func (p *player) pump(pos time.Duration, max int) {
 			p.pending = nil
 			continue
 		}
-		p.bm.Update(p.img)
+		if !p.show(p.pending) {
+			p.pending = nil // the device failed: the CPU decodes it again
+			continue
+		}
 		if !p.motionLogged && p.pending.PTS > p.shownPTS {
 			p.motionLogged = true
 			logf_("startup: video advanced from %v to %v at %v", p.shownPTS, p.pending.PTS, time.Since(t0))
@@ -1415,11 +1461,19 @@ func (p *player) armFade() {
 // reset releases playback and returns to the drop screen, retaining the
 // last video bitmap as its background until another file is opened.
 func (p *player) reset() {
-	if p.img != nil {
+	if p.dec != nil {
+		logf_("playback ended: %d frames shown, %d dropped, on the %s", p.shown, p.dropped, map[bool]string{true: "GPU", false: "CPU"}[p.dec.GPU()])
+	}
+	if p.dec != nil && p.bm != nil {
 		// Compute once at half the ending window's resolution. Scaling back
 		// up gives the selected Gaussian blur without filtering every repaint.
-		frame := imaging.Fill(p.img, emptyW/2, emptyH/2, imaging.Center, imaging.Linear)
-		p.endingBM = ui.NewBitmap(imaging.Blur(frame, float64(endingBlur)/2))
+		if pix, err := p.dec.Snapshot(); err == nil {
+			last := &image.RGBA{Pix: pix, Stride: p.info.Width * 4, Rect: image.Rect(0, 0, p.info.Width, p.info.Height)}
+			frame := imaging.Fill(last, emptyW/2, emptyH/2, imaging.Center, imaging.Linear)
+			p.endingBM = ui.NewBitmap(imaging.Blur(frame, float64(endingBlur)/2))
+		} else {
+			logf_("ending picture: %v", err)
+		}
 	}
 	if p.dec != nil {
 		p.dec.Close()

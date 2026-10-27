@@ -244,6 +244,9 @@ func (r *renderer) render(dst *Image, s *scene.Scene, area image.Rectangle, boun
 				r.glyphs(op)
 			}
 		case scene.OpImage:
+			if op.Image != nil && op.Image.Texture != 0 && len(op.Image.Pix) < 4*op.Image.W*op.Image.H {
+				break // a texture's, whose pixels only the GPU has
+			}
 			if r.blurred != nil && r.blurred[i] != nil {
 				// The image blurred, in its place.
 				b := *op

@@ -81,7 +81,7 @@ func (b *Bitmap) Update(img image.Image) {
 		return // a canvas's: Canvas.Draw draws it
 	}
 	s := scene.NewImage(img)
-	if s.W == b.img.W && s.H == b.img.H {
+	if s.W == b.img.W && s.H == b.img.H && b.img.Texture == 0 {
 		b.img.Pix = s.Pix
 		b.img.Changed()
 	} else {
@@ -91,6 +91,20 @@ func (b *Bitmap) Update(img image.Image) {
 	}
 	b.fresh = 0
 }
+
+// NewTextureBitmap returns a w×h bitmap showing tex, an ID3D11Texture2D of
+// opaque BGRA or RGBA pixels made on the device D3D11Device returns, which
+// the caller draws into on the GPU, as a video decoder does: the renderer
+// samples it as it is, without a copy. Call TextureChanged after drawing
+// into it. Only Windows' GPU renderer shows it; frames drawn in memory,
+// when the GPU fails, leave it out.
+func NewTextureBitmap(w, h int, tex uintptr) *Bitmap {
+	return &Bitmap{img: scene.NewTextureImage(w, h, tex), w: w, h: h}
+}
+
+// TextureChanged records that the texture of a bitmap of NewTextureBitmap
+// holds a new picture. Call it on the main thread, as Update.
+func (b *Bitmap) TextureChanged() { b.img.Changed() }
 
 // Size returns the bitmap's size in pixels, which Image shows as DIPs.
 func (b *Bitmap) Size() (w, h int) { return b.w, b.h }
@@ -107,8 +121,8 @@ func (b *Bitmap) imageSize() (float32, float32) {
 // sampling a bitmap far larger than it shows sees only some of its
 // pixels, which shimmer, where a level averages them all.
 func (b *Bitmap) smaller(shrink float32) *scene.Image {
-	if b.img.Scene != nil {
-		return b.img // a canvas, whose pixels the GPU keeps
+	if b.img.Scene != nil || b.img.Texture != 0 {
+		return b.img // a canvas or a texture, whose pixels the GPU keeps
 	}
 	if shrink < 2 {
 		return b.img

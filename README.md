@@ -10,7 +10,7 @@
 - 拖动窗口直接跟手，拖入文件立即切换，纯音频文件静默退出
 - 安装包注册 16 种扩展的「打开方式」，按用户安装，不需要管理员权限
 
-Win32 窗口、D3D11 渲染和 WASAPI 音频来自 [mygo](https://github.com/egoist/mygo)；解码用 FFmpeg 的最小共享构建（见 [third_party/ffmpeg](third_party/ffmpeg/README.md)）。
+Win32 窗口、D3D11 渲染和 WASAPI 音频来自 [mygo](https://github.com/egoist/mygo)（仓库里带一份改过的 v0.5.5，见 [third_party/mygo/CUPBOX.md](third_party/mygo/CUPBOX.md)）；解码用 FFmpeg 的最小共享构建（见 [third_party/ffmpeg](third_party/ffmpeg/README.md)）。
 
 ## 构建
 
@@ -41,13 +41,15 @@ $env:PATH="$PWD;$env:PATH"; go test ./...
 
 ## 硬件解码
 
-FFmpeg 已带 D3D11VA 硬解，设备探测、分辨率上限、驱动不接受时的逐层回退都在 `decoder` 里。但**默认仍然软解**：渲染器只接受 CPU 像素，每帧要从显存回读一次，实测 1080p 1.05ms → 8.6ms、4K60 4.1ms → 39ms 一帧，反而更慢。
+有独立显卡或核显时**默认硬解，画面全程留在显卡上**（零拷贝）：FFmpeg 在渲染器同一个 D3D11 设备上用 D3D11VA 解码，显示时由显卡的视频处理器把 NV12/P010 直接转成 BGRA 纹理，mygo 直接采样这张纹理，不回读、不在 CPU 上转色、不重新上传。实测 4K60 HEVC 播 16 秒，进程 CPU 时间从软解的 16.8s 降到 1.1s，0 丢帧。
 
-- `CUPBOX_HW=on` 强制走设备（用于对比、或零拷贝落地后验证）
+驱动不接受的流、显卡中途出错，都会在当前帧无缝退回软解；没有显卡（只有 WARP 软件光栅）时直接软解。
+
 - `CUPBOX_HW=off` 强制软解
-- 不设：自动（当前的自动判断结论是软解，启动时不会去建设备）
+- `CUPBOX_HW=on` 强制走设备
+- 不设：自动（有显卡就零拷贝硬解）
 
-详见 [docs/DESIGN.md](docs/DESIGN.md) 的「硬解（D3D11VA）」一节。
+详见 [docs/DESIGN.md](docs/DESIGN.md) 的「零拷贝硬解」一节。
 
 ## 目录
 
@@ -59,7 +61,7 @@ subtitle.go          SRT/ASS 解析与渲染
 input.go             输入状态
 packaging/           NSIS 脚本与打包脚本
 testdata/media/      测试素材与生成脚本
-third_party/         预编译 FFmpeg（LGPL）与 MSYS2 运行时 DLL
+third_party/         预编译 FFmpeg（LGPL）与 MSYS2 运行时 DLL；mygo 的 fork（零拷贝纹理）
 docs/DESIGN.md       设计说明与实测记录
 ```
 
