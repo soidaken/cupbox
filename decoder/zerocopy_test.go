@@ -53,7 +53,9 @@ func TestZeroCopy(t *testing.T) {
 		t.Skip("run by TestZeroCopyChild")
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestZeroCopy(Fallback)?Child$", "-test.v")
-	cmd.Env = append(os.Environ(), "CUPBOX_ZERO_COPY_CHILD=1", "CUPBOX_HW=")
+	// The fixtures are 1080p and smaller, which the automatic path leaves
+	// to the CPU: the device is asked for by hand.
+	cmd.Env = append(os.Environ(), "CUPBOX_ZERO_COPY_CHILD=1", "CUPBOX_HW=on")
 	out, err := cmd.CombinedOutput()
 	t.Logf("%s", out)
 	if err != nil {
@@ -178,8 +180,8 @@ type cpuFrame struct {
 // cpuFrames decodes the first n frames of name on the CPU.
 func cpuFrames(t *testing.T, name string, n int) []cpuFrame {
 	t.Helper()
+	defer os.Setenv("CUPBOX_HW", os.Getenv("CUPBOX_HW"))
 	os.Setenv("CUPBOX_HW", "off")
-	defer os.Setenv("CUPBOX_HW", "")
 	d, _, err := Open(fixture(t, name))
 	if err != nil {
 		t.Fatal(err)

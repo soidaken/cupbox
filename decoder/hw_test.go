@@ -17,12 +17,16 @@ func TestHWUse(t *testing.T) {
 		want                bool
 	}{
 		{"auto, as shipped: the CPU decodes", hwAuto, false, 1920, 1080, 8192, 8192, false, false},
-		{"auto, preferred: ordinary 1080p", hwAuto, true, 1920, 1080, 8192, 8192, false, true},
+		{"auto, preferred: 1080p stays on the CPU", hwAuto, true, 1920, 1080, 8192, 8192, false, false},
+		{"auto, preferred: portrait 1080p stays on the CPU", hwAuto, true, 1080, 1920, 8192, 8192, false, false},
+		{"auto, preferred: 720p stays on the CPU", hwAuto, true, 1280, 720, 8192, 8192, false, false},
+		{"auto, preferred: 1440p goes to the device", hwAuto, true, 2560, 1440, 8192, 8192, false, true},
+		{"auto, preferred: ultrawide 2560x1080 goes to the device", hwAuto, true, 2560, 1080, 8192, 8192, false, true},
 		{"auto, preferred: 4K on a device that stops at 4K", hwAuto, true, 3840, 2160, 4096, 4096, false, true},
 		{"auto, preferred: too wide for an old device", hwAuto, true, 7680, 4320, 4096, 4096, false, false},
 		{"auto, preferred: too tall for an old device", hwAuto, true, 3840, 2160, 8192, 2048, false, false},
 		{"auto, preferred: the device says nothing about its limits", hwAuto, true, 7680, 4320, 0, 0, false, true},
-		{"auto, preferred: refused here before", hwAuto, true, 1920, 1080, 8192, 8192, true, false},
+		{"auto, preferred: refused here before", hwAuto, true, 3840, 2160, 8192, 8192, true, false},
 		{"off, whatever the stream", hwOff, true, 1920, 1080, 8192, 8192, false, false},
 		{"off even when it fits badly", hwOff, true, 7680, 4320, 4096, 4096, false, false},
 		{"on, asked for by hand", hwOn, false, 1920, 1080, 8192, 8192, false, true},

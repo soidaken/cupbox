@@ -64,10 +64,16 @@ func hwMightBeUsed() bool {
 	return mode == hwOn || (mode == hwAuto && hwPreferred)
 }
 
+// hwMaxCPUPixels is the largest picture the automatic path leaves to the
+// CPU: up to 1080p (by pixels, so 1080x1920 too) software decoding is
+// cheap and starts without the device's first-frame latency; above it the
+// device goes first, and the CPU is the fallback.
+const hwMaxCPUPixels = 1920 * 1080
+
 // hwUse reports whether a stream should be given to the device. The build
 // and the machine are already known to have one; this is the rest of the
-// policy: ask for it only when it is preferred, fits what the device
-// decodes, and did not fail here before.
+// policy: ask for it only when it is preferred, the picture is larger
+// than 1080p, fits what the device decodes, and did not fail here before.
 func hwUse(mode hwMode, preferred bool, width, height, maxWidth, maxHeight int, refused bool) bool {
 	switch mode {
 	case hwOff:
@@ -75,7 +81,7 @@ func hwUse(mode hwMode, preferred bool, width, height, maxWidth, maxHeight int, 
 	case hwOn:
 		return true
 	}
-	if !preferred || refused {
+	if !preferred || refused || width*height <= hwMaxCPUPixels {
 		return false
 	}
 	if maxWidth > 0 && width > maxWidth {
@@ -112,7 +118,11 @@ func goHWAllowed(codec, profile, width, height, maxWidth, maxHeight C.int) C.int
 	if hwUse(mode, hwPreferred, int(width), int(height), int(maxWidth), int(maxHeight), refused) {
 		return 1
 	}
-	if mode == hwAuto {
+	if mode == hwAuto && hwPreferred && int(width)*int(height) <= hwMaxCPUPixels {
+		Note(fmt.Sprintf("%dx%d is 1080p or smaller: decoding on the CPU; CUPBOX_HW=on uses the device", int(width), int(height)))
+	} else if mode == hwAuto && hwPreferred {
+		Note(fmt.Sprintf("%dx%d is beyond what the device decodes: decoding on the CPU", int(width), int(height)))
+	} else if mode == hwAuto {
 		hwOnce.Do(func() {
 			Note("the device could decode this, but without the renderer's device its pictures would be copied back, slower than the CPU; CUPBOX_HW=on tries it")
 		})
