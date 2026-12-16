@@ -12,6 +12,7 @@
 | `internal/raster/raster.go` | 内存绘制（GPU 失败时）遇到纹理图片跳过，不读空的 `Pix`。 |
 | `ui/bitmap.go` | `NewTextureBitmap(w, h, tex)`、`TextureChanged()`；纹理位图不做 CPU 缩小层级，`Update` 换回内存图片。 |
 | `ui/gpu_windows.go`、`ui/texture_other.go` | `D3D11Device()`：返回共享设备（软件光栅时报错），其它平台报错。 |
+| `ui/window.go` | `MYGO_GPU=lateGPU`：首帧先用内存绘制（窗口立刻有画面），`lateGPUDelay`（150ms）后再建 GPU 渲染器，并主动请求那一帧；驱动建 D3D11 设备要 120ms 以上，等等它窗口会先空着。Cupbox 对不需要显卡纹理的首屏都这样用（软解视频、图片、GIF、空窗口），设备已在后台预建，接管时不用现等。 |
 
 和上游的差异可以这样看：
 

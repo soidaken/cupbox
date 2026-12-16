@@ -20,3 +20,6 @@ Thumbs.db
 # local experiments: downloaded media, probe runs, screenshots
 /spike/
 /cupbox_dbg.exe
+
+# personal design notes: kept on this machine only
+/docs/

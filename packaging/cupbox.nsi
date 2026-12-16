@@ -6,6 +6,7 @@ Unicode true
 !define APPNAME    "Cupbox"
 !define APPVER     "0.3.0"
 !define PROGID     "Cupbox.Video"
+!define PROGPIC    "Cupbox.Picture"
 !define PUBLISHER  "Cupbox"
 
 Name "${APPNAME}"
@@ -48,6 +49,16 @@ VIAddVersionKey "LegalCopyright"  "${PUBLISHER}"
 !macroend
 !macro UnassocExt EXT
   DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "${PROGID}"
+  DeleteRegValue HKCU "Software\${APPNAME}\Capabilities\FileAssociations" "${EXT}"
+!macroend
+
+; The picture types, offered under their own "Cupbox 图片" entry.
+!macro AssocPicExt EXT
+  WriteRegStr HKCU "Software\Classes\${EXT}\OpenWithProgids" "${PROGPIC}" ""
+  WriteRegStr HKCU "Software\${APPNAME}\Capabilities\FileAssociations" "${EXT}" "${PROGPIC}"
+!macroend
+!macro UnassocPicExt EXT
+  DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "${PROGPIC}"
   DeleteRegValue HKCU "Software\${APPNAME}\Capabilities\FileAssociations" "${EXT}"
 !macroend
 
@@ -98,6 +109,13 @@ Section "Cupbox" SecMain
   WriteRegStr HKCU "Software\Classes\${PROGID}\DefaultIcon" "" "$INSTDIR\cupbox.exe,0"
   WriteRegStr HKCU "Software\Classes\${PROGID}\shell\open\command" "" '"$INSTDIR\cupbox.exe" "%1"'
 
+  ; The picture types Cupbox shows, kept apart from the video ones so that
+  ; Settings lists both names.
+  WriteRegStr HKCU "Software\Classes\${PROGPIC}" "" "Cupbox 图片"
+  WriteRegStr HKCU "Software\Classes\${PROGPIC}" "FriendlyTypeName" "Cupbox 图片"
+  WriteRegStr HKCU "Software\Classes\${PROGPIC}\DefaultIcon" "" "$INSTDIR\cupbox.exe,0"
+  WriteRegStr HKCU "Software\Classes\${PROGPIC}\shell\open\command" "" '"$INSTDIR\cupbox.exe" "%1"'
+
   ; What Settings > Default apps reads
   WriteRegStr HKCU "Software\${APPNAME}\Capabilities" "ApplicationName"        "${APPNAME}"
   WriteRegStr HKCU "Software\${APPNAME}\Capabilities" "ApplicationDescription" "极简视频播放器：双击就播，没有界面。"
@@ -119,6 +137,13 @@ Section "Cupbox" SecMain
   !insertmacro AssocExt ".wmv"
   !insertmacro AssocExt ".asf"
   !insertmacro AssocExt ".ogv"
+  !insertmacro AssocPicExt ".png"
+  !insertmacro AssocPicExt ".jpg"
+  !insertmacro AssocPicExt ".jpeg"
+  !insertmacro AssocPicExt ".webp"
+  !insertmacro AssocPicExt ".gif"
+  !insertmacro AssocPicExt ".ico"
+  !insertmacro AssocPicExt ".svg"
 
   ; An earlier version used one ProgID per type: clear it away
   DeleteRegKey HKCU "Software\Classes\Cupbox.mp4"
@@ -156,6 +181,7 @@ Section "Uninstall"
   Delete "$DESKTOP\${APPNAME}.lnk"
 
   DeleteRegKey HKCU "Software\Classes\${PROGID}"
+  DeleteRegKey HKCU "Software\Classes\${PROGPIC}"
   !insertmacro UnassocExt ".mp4"
   !insertmacro UnassocExt ".m4v"
   !insertmacro UnassocExt ".mkv"
@@ -172,6 +198,13 @@ Section "Uninstall"
   !insertmacro UnassocExt ".wmv"
   !insertmacro UnassocExt ".asf"
   !insertmacro UnassocExt ".ogv"
+  !insertmacro UnassocPicExt ".png"
+  !insertmacro UnassocPicExt ".jpg"
+  !insertmacro UnassocPicExt ".jpeg"
+  !insertmacro UnassocPicExt ".webp"
+  !insertmacro UnassocPicExt ".gif"
+  !insertmacro UnassocPicExt ".ico"
+  !insertmacro UnassocPicExt ".svg"
   DeleteRegKey HKCU "Software\Classes\Applications\cupbox.exe"
   DeleteRegKey HKCU "Software\${APPNAME}"
   DeleteRegValue HKCU "Software\RegisteredApplications" "${APPNAME}"

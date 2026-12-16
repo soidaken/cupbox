@@ -18,6 +18,7 @@ type Info struct {
 	VideoBitRate  int64 // average encoded bits/s; zero when unavailable
 	AudioBitRate  int64
 	HasAudio      bool
+	Frames        int // pictures in the video track, 0 when the file does not say
 
 	// HW names the device decoding this file, empty when the pictures are
 	// decoded on the CPU. It changes to empty if playback had to fall back.

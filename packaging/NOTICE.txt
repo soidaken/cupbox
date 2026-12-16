@@ -19,6 +19,13 @@ that reason.
 
 FFmpeg source: https://github.com/FFmpeg/FFmpeg (release/8.0)
 
+SVG pictures are drawn by resvg (https://github.com/linebender/resvg),
+used through the C API and linked into cupbox.exe as a static library
+(the Go wrapper is github.com/xo/resvg, MIT, with one local change: no
+font scan at start-up). resvg itself is under the
+Mozilla Public License 2.0; its source is at the address above, and the
+cupbox.exe build uses it unmodified apart from compiling.
+
 The ending background uses imaging (https://github.com/disintegration/imaging).
 
 The MIT License (MIT)

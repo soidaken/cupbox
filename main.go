@@ -30,10 +30,15 @@ const (
 	overlayHeight = 112
 	emptyW        = 960
 	emptyH        = 640
-	dragSlop      = 4               // pixels a press may wander before it moves the window
-	moveSlop      = 5               // pixels the pointer must travel to count as activity
-	hideAfter     = 2 * time.Second // how long the overlay stays after the pointer rests
-	endingBlur    = 30              // ending background strength on our 0–100 scale
+	dragSlop      = 4                       // pixels a press may wander before it moves the window
+	moveSlop      = 5                       // pixels the pointer must travel to count as activity
+	hideAfter     = 2 * time.Second         // how long the overlay stays after the pointer rests
+	stepHoldDelay = 400 * time.Millisecond  // a held A or D waits this long before scrubbing
+	stepHoldSlow  = 150 * time.Millisecond  // then a step this often: about seven a second
+	stepHoldFast  = 40 * time.Millisecond   // quickening to this: twenty-five a second
+	stepHoldRamp  = 2500 * time.Millisecond // over this much holding
+	stepScanMax   = time.Second             // furthest one held step moves the picture
+	endingBlur    = 30                      // ending background strength on our 0–100 scale
 
 	// audioStartGrace is how long the picture waits for the sound before
 	// running on its own clock. Opening a cold output device — WASAPI
@@ -61,32 +66,51 @@ func main() {
 		}
 	}
 	entered := time.Now()
+	// The device takes longest of anything before the first frame, and
+	// nothing needs it at once: it is made beside the rest.
+	prewarmGPU()
 	logf_("startup: main entered at %s; main-package globals=%v", entered.Format(time.RFC3339Nano), entered.Sub(t0))
 	logStartupProcess(entered)
-	var (
-		p    *player
-		winW = emptyW
-		winH = emptyH
-	)
+	setPath := settingsPath()
+	p := newPlayer(loadSettings(setPath))
+	winW, winH := emptyW, emptyH
 	if len(os.Args) < 2 {
-		p = &player{empty: true}
-		p.in = newInput()
+		p.empty = true
+		drawLate()
+	} else if ph, err := openPhoto(os.Args[1]); err == nil {
+		// A picture: no decoder, no sound. Its first frames draw in memory
+		// and the GPU takes over a moment later, so that it is on screen
+		// at once; MYGO_GPU=1 asks for the GPU from the first frame.
+		if os.Getenv("MYGO_GPU") == "1" {
+			useGPUDevice()
+		}
+		drawLate()
+		logf_("startup: picture %s %dx%d at %v", os.Args[1], ph.w, ph.h, time.Since(t0))
+		p.photo, p.sourcePath = ph, os.Args[1]
+		p.bar, p.idle, p.nudgeUntil = 1, time.Now(), time.Now().Add(photoNudge)
+		p.cache.put(ph)
+	} else if !errors.Is(err, errNotImage) {
+		fail(err.Error())
 	} else {
 		path := os.Args[1]
 		decoder.Note = func(s string) { logf_("hw: %s", s) }
-		useGPUDevice()
 		logf_("startup: opening video %q", path)
-		dec, info, err := decoder.Open(path)
+		dec, info, err := openVideo(path)
 		logf_("startup: video open at %v", time.Since(t0))
 		if errors.Is(err, decoder.ErrNoVideo) || (err == nil && (info.Width == 0 || info.Height == 0)) {
 			// An audio file, or anything else without a picture: Cupbox
 			// plays pictures only, and says nothing.
-			os.Exit(0)
+			exit(0)
 		}
 		if err != nil {
 			fail(err.Error())
 		}
-		p = &player{dec: dec, info: info, sourcePath: path, volume: 1, in: newInput()}
+		if !dec.GPU() {
+			// Pictures from the CPU draw in memory too, until the GPU is
+			// there: a window needs no device to show its first frame.
+			drawLate()
+		}
+		p.dec, p.info, p.sourcePath = dec, info, path
 		p.newPicture()
 		logf_("startup: decoding first picture")
 
@@ -96,7 +120,7 @@ func main() {
 		if f, err := dec.Next(); err != nil {
 			fail("cannot decode: " + err.Error())
 		} else {
-			p.shownPTS = f.PTS
+			p.shownPTS, p.firstPTS = f.PTS, f.PTS
 			p.show(f)
 		}
 		logf_("startup: first picture decoded at %v", time.Since(t0))
@@ -115,6 +139,7 @@ func main() {
 			p.ad = ad
 			logf_("startup: creating audio player")
 			p.ap = audio.NewPlayer(ad)
+			p.applyVolume()
 			logf_("startup: starting audio player")
 			p.ap.Play()
 			logf_("startup: audio Play returned at %v (device opens asynchronously)", time.Since(t0))
@@ -137,11 +162,18 @@ func main() {
 		if p.dec != nil {
 			w, h = fitToScreen(p.info.Width, p.info.Height)
 		}
+		if p.photo != nil {
+			w, h = photoWindowSize()
+		}
 		x, y := cascadePosition(w, h)
 		logf_("place %dx%d at %d,%d", w, h, x, y)
 		logf_("startup: creating window %dx%d", w, h)
+		title := "Cupbox"
+		if !p.empty {
+			title = windowTitle(p.sourcePath)
+		}
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:          "Cupbox",
+			Title:          title,
 			Width:          w,
 			Height:         h,
 			X:              x,
@@ -158,6 +190,9 @@ func main() {
 			logf_("window icon: %v", err)
 		}
 		logf_("startup: window icon ready at %v", time.Since(t0))
+		// The window is shown before it has painted: ask for the first
+		// frame now, or the picture waits for some other reason to redraw.
+		win.Invalidate()
 		win.OnFileDrop(func(e *mygo.FileDropEvent) {
 			if len(e.Paths) > 0 {
 				p.requestOpen(e.Paths[0])
@@ -168,12 +203,26 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		fail(err.Error())
 	}
+	if err := saveSettings(setPath, p.settings()); err != nil {
+		logf_("settings: %v", err)
+	}
+	flushLog()
+}
+
+// newPlayer is a player with nothing open, set as the user left it.
+func newPlayer(s settings) *player {
+	return &player{volume: s.Volume, muted: s.Muted, loop: s.Loop, in: newInput(), cache: newPhotoCache()}
+}
+
+// settings is what the player keeps for the next window.
+func (p *player) settings() settings {
+	return settings{Volume: p.volume, Muted: p.muted, Loop: p.loop}
 }
 
 func fail(msg string) {
 	logf_("fatal: %s", msg)
 	alert(msg)
-	os.Exit(1)
+	exit(1)
 }
 
 // alert shows a one-line message in a native box: a windowed program has
@@ -232,6 +281,7 @@ var (
 	procOpenProcess          = kernel32.NewProc("OpenProcess")
 	procQueryImageName       = kernel32.NewProc("QueryFullProcessImageNameW")
 	procCloseHandle          = kernel32.NewProc("CloseHandle")
+	procGetProcessTimes      = kernel32.NewProc("GetProcessTimes")
 	procSystemParametersInfo = user32.NewProc("SystemParametersInfoW")
 	procEnumWindows          = user32.NewProc("EnumWindows")
 	procMessageBoxW          = user32.NewProc("MessageBoxW")
@@ -323,10 +373,47 @@ type player struct {
 	cpuBm    *ui.Bitmap  // shows img
 	gpuBm    *ui.Bitmap  // shows the decoder's texture, when the pictures stay on the GPU
 	endingBM *ui.Bitmap  // cached blurred last frame, only used on the ending screen
-	ad       *decoder.Audio
-	ap       *audio.Player
-	win      *mygo.Window
-	subs     *subtitles // a sidecar .srt next to the video
+
+	ad   *decoder.Audio
+	ap   *audio.Player
+	win  *mygo.Window
+	subs *subtitles // a sidecar .srt next to the video
+
+	// A picture on screen: its own zoom and offset, and a GIF's clock.
+	photo      *photo
+	zoom       float32
+	zoomTarget float32
+	zoomX      float32 // the picture point under this window position stays put
+	zoomY      float32
+	zoomU      float64
+	zoomV      float64
+	zoomAt     time.Time
+	zoomFlash  time.Time
+	panX       float32
+	panY       float32
+	panning    bool
+	panBX      float32
+	panBY      float32
+	panTX      float32
+	panTY      float32
+	photoTimer *time.Timer
+	nudgeUntil time.Time // a picture was just opened: keep painting a moment
+	photoRot   int       // quarter turns clockwise the picture is shown at (R)
+	cache      *photoCache
+
+	// The folder of the file on screen, for the arrows and page keys:
+	// list is in use, listed came in from a goroutine (under mu).
+	list       *folderList
+	listed     *folderList
+	navHeld    bool
+	navKeyDown ui.Key
+	navAt      time.Time
+
+	// What the overlay says besides itself.
+	toastText string
+	toastAt   time.Time
+	help      bool // the list of keys is shown (F1)
+	topmost   bool // the window stays above others (T)
 
 	embedded   []decoder.SubtitleEvent // the file's own subtitle track
 	subStyle   assStyle
@@ -334,8 +421,10 @@ type player struct {
 	subBmp     *ui.Bitmap // the picture subtitle being shown
 	subBmpAt   string
 
+	stepping        bool // paused by a frame step: the frame count shows
 	pending         *decoder.Frame
 	shownPTS        time.Duration // timestamp of the frame actually on screen
+	firstPTS        time.Duration // the file's own zero: its first picture
 	eof             bool
 	paused          bool
 	base            time.Duration
@@ -349,9 +438,10 @@ type player struct {
 	lateAudio       bool // the picture runs on its own clock: the sound was slow to start
 
 	volume float64
-
+	muted  bool
 	// overlay
 	bar           float32
+	loop          bool // play the file again when it reaches the end
 	idle          time.Time
 	dragging      bool
 	overBar       bool
@@ -366,6 +456,9 @@ type player struct {
 	lastTap       time.Time
 	keyHeld       bool
 	keyLast       time.Time
+	stepHeld      bool      // A or D is down: the count scrubs while it is
+	stepBegan     time.Time // when the hold started: the pace quickens from here
+	stepAt        time.Time // when the next held step is due
 
 	lastX float32
 	lastY float32
@@ -378,6 +471,7 @@ type player struct {
 	saved      rect
 	savedStyle uintptr
 	dragWin    bool
+	dragBtn    int // the button that grabbed the window: 0 left, 1 right
 	dragMoved  bool
 	dragFrom   point
 	winFrom    rect
@@ -555,9 +649,12 @@ func (p *player) raise() {
 		return
 	}
 	hwnd := p.win.NativeHandle()
-	// Top of the z-order, without staying above other windows.
+	// Top of the z-order, without staying above other windows (unless the
+	// window is kept on top).
 	setWindowPos(hwnd, hwndTop, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
-	setWindowPos(hwnd, hwndNotTop, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+	if !p.topmost && !p.full {
+		setWindowPos(hwnd, hwndNotTop, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+	}
 
 	fg, _, _ := procForeground.Call()
 	ft, _, _ := procWindowThread.Call(fg, 0)
@@ -575,7 +672,7 @@ func (p *player) raise() {
 	}
 }
 
-func (p *player) startWindowDrag(c point) {
+func (p *player) startWindowDrag(c point, btn int) {
 	if p.win == nil || p.full {
 		return
 	}
@@ -583,14 +680,14 @@ func (p *player) startWindowDrag(c point) {
 	if !ok {
 		return
 	}
-	p.dragWin, p.dragMoved, p.dragFrom, p.winFrom = true, false, c, r
+	p.dragWin, p.dragBtn, p.dragMoved, p.dragFrom, p.winFrom = true, btn, false, c, r
 }
 
 func (p *player) dragTo(c point) {
 	if !p.dragWin {
 		return
 	}
-	if !p.in.PointerDown(0) {
+	if !p.in.PointerDown(p.dragBtn) {
 		p.dragWin = false
 		return
 	}
@@ -622,7 +719,7 @@ func (p *player) pointerScreen(ev ui.InputEvent) (point, bool) {
 // Move the window on pointer events, before any video frame is decoded or
 // painted. Dragging a still window no longer needs an animation loop.
 func (p *player) handleInput(ev ui.InputEvent) bool {
-	if ev.Kind == ui.InputPointerUp && ev.Button == 0 && p.dragWin {
+	if ev.Kind == ui.InputPointerUp && p.dragWin && (ev.Button == 0 || ev.Button == p.dragBtn) {
 		// mygo delivers the final pointer move before the release event.
 		// Applying the same local coordinates again would move twice.
 		if p.dragMoved {
@@ -632,6 +729,18 @@ func (p *player) handleInput(ev ui.InputEvent) bool {
 	handled := p.in.handle(ev)
 	switch ev.Kind {
 	case ui.InputPointerDown:
+		if p.photo != nil {
+			p.photoPointerDown(ev)
+			break
+		}
+		if ev.Button == 1 {
+			// The right button moves the window, for a picture and a video
+			// alike.
+			if c, ok := p.pointerScreen(ev); ok {
+				p.startWindowDrag(c, 1)
+			}
+			break
+		}
 		if ev.Button != 0 {
 			break
 		}
@@ -645,7 +754,7 @@ func (p *player) handleInput(ev ui.InputEvent) bool {
 			p.toggleFullscreen()
 		} else {
 			if c, ok := p.pointerScreen(ev); ok {
-				p.startWindowDrag(c)
+				p.startWindowDrag(c, 0)
 			}
 		}
 		p.lastTap = now
@@ -657,7 +766,7 @@ func (p *player) handleInput(ev ui.InputEvent) bool {
 			return false // moving the native window needs no content repaint
 		}
 	case ui.InputPointerUp:
-		if ev.Button == 0 {
+		if ev.Button == 0 || ev.Button == p.dragBtn {
 			p.dragWin = false
 		}
 	}
@@ -678,14 +787,23 @@ func (p *player) requestOpen(path string) {
 	}
 }
 
-// load replaces the current video on the UI thread after the new first
-// frame is decoded successfully.
-func (p *player) load(path string) {
-	useGPUDevice()
-	dec, info, err := decoder.Open(path)
+// load replaces what is on screen with path, on the UI thread, once the
+// new file's first frame is decoded: a file that does not open leaves the
+// old one playing, and says why in the error.
+func (p *player) load(path string) error {
+	if ph, err := openPhoto(path); err == nil {
+		p.showPhoto(ph, false)
+		return nil
+	} else if !errors.Is(err, errNotImage) {
+		return err
+	}
+	dec, info, err := openVideo(path)
 	var first *decoder.Frame
 	if errors.Is(err, decoder.ErrNoVideo) || (err == nil && (info.Width == 0 || info.Height == 0)) {
-		return // audio only: dropped files with no picture are ignored
+		if dec != nil {
+			dec.Close()
+		}
+		return errNoPicture // audio only: Cupbox plays pictures
 	}
 	if err == nil {
 		first, err = dec.Next()
@@ -695,22 +813,17 @@ func (p *player) load(path string) {
 			dec.Close()
 		}
 		logf_("open ignored: %v", err)
-		alert("打不开这个文件：" + err.Error())
-		return
+		return err
 	}
 	ad, aerr := decoder.OpenAudio(path)
 
-	if p.dec != nil {
-		p.dec.Close()
-	}
-	if p.ap != nil {
-		p.ap.Close()
-	}
-	if p.ad != nil {
-		p.ad.Close()
-	}
+	wasVideo := p.dec != nil
+	p.closeMedia()
+	p.cache.keep() // the pictures read ahead are of no use to a video
 	p.dec, p.info, p.ad, p.ap = dec, info, nil, nil
-	p.shownPTS = first.PTS
+	p.photo = nil
+	p.zoom, p.zoomTarget, p.panning = 0, 0, false
+	p.shownPTS, p.firstPTS = first.PTS, first.PTS
 	p.sourcePath = path
 	p.subs = loadSubtitles(path)
 	p.subStyle = parseASSHeader(dec.SubtitleHeader())
@@ -719,6 +832,7 @@ func (p *player) load(path string) {
 	if aerr == nil {
 		p.ad = ad
 		p.ap = audio.NewPlayer(ad)
+		p.applyVolume()
 		p.ap.Play()
 	}
 	p.newPicture()
@@ -727,18 +841,57 @@ func (p *player) load(path string) {
 	p.endingBM = nil
 	p.base, p.started = 0, time.Now()
 	p.lateAudio = false
+	p.stepping = false
 	p.paused, p.eof, p.pending = false, false, nil
 	p.bar, p.idle = 1, time.Now()
-	if p.full {
+	if p.full && !wasVideo {
 		p.toggleFullscreen()
 	}
-	if p.win != nil {
+	if p.win != nil && !p.full {
 		w, h := fitToScreen(info.Width, info.Height)
 		p.win.SetContentSize(w, h)
 		p.keepOnScreen()
 	}
 	p.raise()
+	p.setTitle()
+	p.prepareFolder()
 	logf_("loaded %s %dx%d", path, info.Width, info.Height)
+	return nil
+}
+
+// errNoPicture is a file with sound and no picture, which Cupbox leaves.
+var errNoPicture = errors.New("没有画面")
+
+// openFailed says why a file did not open: in a toast over a window that
+// plays something, in a box over one that has nothing to show.
+func (p *player) openFailed(path string, err error) {
+	if errors.Is(err, errNoPicture) {
+		return // a sound file dropped on the window: ignored, as at start
+	}
+	msg := "打不开 " + filepath.Base(path) + "：" + err.Error()
+	if p.empty && p.endingBM == nil {
+		alert(msg)
+		return
+	}
+	p.toast(msg)
+}
+
+// closeMedia releases the video's decoder and sound, and its subtitles.
+func (p *player) closeMedia() {
+	if p.dec != nil {
+		p.dec.Close()
+		p.dec = nil
+	}
+	if p.ap != nil {
+		p.ap.Close()
+		p.ap = nil
+	}
+	if p.ad != nil {
+		p.ad.Close()
+		p.ad = nil
+	}
+	p.pending, p.subs = nil, nil
+	p.embedded, p.subBmp, p.subBmpAt = nil, nil, ""
 }
 
 // mute silences the sound while seeks churn, and restores the volume after.
@@ -749,7 +902,7 @@ func (p *player) mute(on bool) {
 	if on {
 		p.ap.SetVolume(0)
 	} else {
-		p.ap.SetVolume(p.volume)
+		p.applyVolume()
 	}
 }
 
@@ -764,6 +917,7 @@ func (p *player) setPaused(v bool) {
 		}
 	} else {
 		p.started = time.Now()
+		p.stepping = false
 		if p.ap != nil {
 			p.ap.Play()
 		}
@@ -788,6 +942,7 @@ func (p *player) seekTo(t time.Duration) {
 	p.pending = nil
 	p.base = t
 	p.started = time.Now()
+	p.stepping = false
 	p.lateAudio = false
 	landed := time.Duration(-1)
 	if err == nil {
@@ -841,6 +996,7 @@ func (p *player) stepFrame(backward bool) {
 		return
 	}
 	p.setPaused(true)
+	p.stepping = true
 	from := p.shownPTS
 	var f *decoder.Frame
 	var err error
@@ -849,13 +1005,19 @@ func (p *player) stepFrame(backward bool) {
 	} else {
 		f, err = p.dec.SeekTo(from + time.Millisecond)
 	}
+	p.stepTo(f, err, from, "frame step")
+}
+
+// stepTo puts a stepped frame on screen, or stays where it was when the
+// file has nothing that way.
+func (p *player) stepTo(f *decoder.Frame, err error, from time.Duration, what string) {
 	p.embedded = append(p.embedded[:0], p.dec.Subtitles()...)
 	p.pending = nil
 	p.eof, p.eofAt = false, time.Time{}
 	p.bar, p.idle = 1, time.Now()
 	if err != nil {
 		if !errors.Is(err, decoder.ErrEOF) {
-			logf_("frame step: %v", err)
+			logf_("%s: %v", what, err)
 		}
 		p.base = from
 		return
@@ -866,26 +1028,7 @@ func (p *player) stepFrame(backward bool) {
 	if p.ap != nil {
 		p.ap.Seek(f.PTS)
 	}
-	logf_("frame step backward=%t %v -> %v paused=%t", backward, from, f.PTS, p.paused)
-}
-
-// gpuDevice gives the decoder the device windows draw with, once.
-var gpuDevice sync.Once
-
-// useGPUDevice has the decoder decode on the Direct3D 11 device windows draw
-// with, so that hardware-decoded pictures stay on the GPU. Made before the
-// first window, it is the device the window's renderer takes up after.
-// The process keeps its reference for as long as it lives.
-func useGPUDevice() {
-	gpuDevice.Do(func() {
-		dev, err := ui.D3D11Device()
-		if err != nil {
-			logf_("hw: no GPU device to decode on: %v", err)
-			return
-		}
-		decoder.SetDevice(dev)
-		logf_("startup: GPU device ready at %v", time.Since(t0))
-	})
+	logf_("%s %v -> %v", what, from, f.PTS)
 }
 
 // newPicture readies the bitmaps for a video of p.info's size, which the
@@ -929,6 +1072,11 @@ func (p *player) pump(pos time.Duration, max int) {
 			f, err := p.dec.Next()
 			p.embedded = append(p.embedded, p.dec.Subtitles()...)
 			if err != nil {
+				if p.loop && errors.Is(err, decoder.ErrEOF) {
+					logf_("loop restart from %v", p.shownPTS)
+					p.restart(false)
+					return
+				}
 				p.eof = true
 				p.eofAt = time.Now().Add(1200 * time.Millisecond)
 				return
@@ -957,6 +1105,20 @@ func (p *player) pump(pos time.Duration, max int) {
 	}
 }
 
+// restart plays the file from its beginning, picture and sound together.
+// Looping does it in silence, the overlay stays as it was; Space after the
+// end shows the overlay, as it does when a file is opened.
+func (p *player) restart(showOverlay bool) {
+	p.seekTo(0)
+	p.setPaused(false)
+	if p.ap != nil {
+		p.ap.Play() // an audio voice that reached EOF also needs restarting
+	}
+	if showOverlay {
+		p.bar, p.idle = 1, time.Now()
+	}
+}
+
 // Keep rounded window corners without Windows 11's visible border.
 // Fullscreen uses square corners to cover the whole display.
 func setDwm(hwnd uintptr, corners int32, border uint32) {
@@ -972,14 +1134,18 @@ func (p *player) toggleFullscreen() {
 	if p.win == nil {
 		return
 	}
+	// A picture shown to fit stays fitting in the other size: the window's
+	// shape is what changed, not the view.
+	wasFit := p.photoIsFit()
 	hwnd := p.win.NativeHandle()
 	if p.full {
 		setWindowLong(hwnd, gwlStyle, p.savedStyle)
 		w := p.saved.Right - p.saved.Left
 		h := p.saved.Bottom - p.saved.Top
-		setWindowPos(hwnd, hwndNotTop, p.saved.Left, p.saved.Top, w, h, swpFrameChanged)
+		setWindowPos(hwnd, p.zAfter(), p.saved.Left, p.saved.Top, w, h, swpFrameChanged)
 		setDwm(hwnd, dwmcpRound, dwmColorNone)
 		p.full = false
+		p.refitPhoto(wasFit)
 		return
 	}
 	m, ok := monitorOf(hwnd)
@@ -994,6 +1160,17 @@ func (p *player) toggleFullscreen() {
 	setWindowPos(hwnd, hwndTop, m.Left, m.Top, m.Right-m.Left, m.Bottom-m.Top, swpShowWindow|swpFrameChanged)
 	setDwm(hwnd, dwmcpDoNotRound, dwmColorNone)
 	p.full = true
+	p.refitPhoto(wasFit)
+}
+
+// refitPhoto shows a picture that was fitting the old window fitting the
+// new one, or leaves its own zoom alone.
+func (p *player) refitPhoto(wasFit bool) {
+	if p.photo == nil || !wasFit {
+		return
+	}
+	p.zoom, p.zoomTarget = 0, 0
+	p.panX, p.panY, p.panning = 0, 0, false
 }
 
 func (p *player) update() {
@@ -1022,9 +1199,12 @@ func (p *player) update() {
 	}
 
 	if p.in.Pressed(ui.KeyEscape) {
-		if p.full {
+		switch {
+		case p.help:
+			p.help = false
+		case p.full:
 			p.toggleFullscreen() // a fullscreen picture goes back to its window
-		} else {
+		default:
 			mygo.App.Quit()
 		}
 		return
@@ -1035,18 +1215,34 @@ func (p *player) update() {
 	p.openPath = ""
 	p.mu.Unlock()
 	if pending != "" {
-		p.load(pending)
+		if err := p.load(pending); err != nil {
+			p.openFailed(pending, err)
+		}
+	}
+	p.adoptFolder()
+	p.commonKeys(now)
+	if p.photo != nil {
+		p.updatePhoto(now, over, x, y, w, h)
+		return
+	}
+	// PgUp and PgDn step through the folder's videos, also from the screen
+	// a video ends on.
+	if p.sourcePath != "" && (!p.empty || p.endingBM != nil) {
+		if step := p.navKey(now, videoNavKeys); step != 0 {
+			p.navigate(step, false)
+			p.idle = now
+			if p.photo != nil {
+				return
+			}
+		}
 	}
 	if p.in.Pressed(ui.KeySpace) && (p.empty || p.eof) && p.sourcePath != "" {
 		if p.empty {
-			p.load(p.sourcePath)
-		} else {
-			p.seekTo(0)
-			p.setPaused(false)
-			if p.ap != nil {
-				p.ap.Play() // an audio voice that reached EOF also needs restarting
+			if err := p.load(p.sourcePath); err != nil {
+				p.openFailed(p.sourcePath, err)
 			}
-			p.bar, p.idle = 1, now
+		} else {
+			p.restart(true)
 		}
 		logf_("replay from start")
 		return // this Space starts playback; do not treat it as a pause too
@@ -1058,16 +1254,37 @@ func (p *player) update() {
 	if p.empty {
 		return
 	}
+	// A and D step one frame a press. Held, they keep stepping: a short
+	// pause first, so a tap stays one frame, then ten a second, slow enough
+	// to watch the picture change.
 	if p.in.Pressed(ui.KeyA) || p.in.Pressed(ui.KeyD) {
 		p.stepFrame(p.in.Pressed(ui.KeyA))
+		p.stepHeld, p.stepBegan = true, now
+		p.stepAt = now.Add(stepHoldDelay)
 		return
 	}
+	if p.stepHeld && (p.in.Down(ui.KeyA) || p.in.Down(ui.KeyD)) {
+		if !now.Before(p.stepAt) {
+			held := now.Sub(p.stepBegan)
+			p.scanStep(p.in.Down(ui.KeyA), scanDelta(held, p.frameLength()))
+			p.stepAt = now.Add(stepInterval(held))
+			return
+		}
+		return
+	}
+	p.stepHeld = false
 	if len(p.in.pressed) > 0 || p.in.bPressed[0] || p.in.wheelY != 0 {
 		p.idle = now
 	}
 	if p.in.Pressed(ui.KeySpace) {
 		p.setPaused(!p.paused)
 		p.idle = now
+	}
+	if p.in.Pressed(ui.KeyM) {
+		p.toggleMute(now)
+	}
+	if p.in.Pressed(ui.KeyL) {
+		p.toggleLoop(now, true)
 	}
 
 	// Arrow keys: a tap steps two seconds; holding repeats the step as
@@ -1090,24 +1307,28 @@ func (p *player) update() {
 	step(ui.KeyLeft, -2*time.Second)
 	step(ui.KeyRight, 2*time.Second)
 
-	// Volume: the wheel, with nothing on screen to show it.
+	// Volume: the wheel, and the up and down arrows.
 	// The wheel arrives as about ±100 per notch: scrolling down is
 	// positive here, and lowers the volume.
 	if _, dy := p.in.Wheel(); dy != 0 && p.ap != nil {
-		p.volume = min(max(p.volume-float64(dy)/100*0.05, 0), 1)
-		p.ap.SetVolume(p.volume)
-		p.idle = now
-		p.volAt = now
-		logf_("volume %.0f%%", p.volume*100)
+		p.changeVolume(-float64(dy)/100*0.05, now)
+	}
+	if p.in.Pressed(ui.KeyUp) {
+		p.changeVolume(0.05, now)
+	}
+	if p.in.Pressed(ui.KeyDown) {
+		p.changeVolume(-0.05, now)
 	}
 
 	inBar := over && y >= h-barHeight
 	p.overBar = inBar
 	// The overlay stays while the pointer rests over it: the bar, the clock
-	// above it, and the scrim they sit on.
-	p.overUI = over && y >= h-overlayHeight
+	// above it, the scrim they sit on, and the name at the top.
+	p.overUI = over && (y >= h-overlayHeight || y < topBarHeight)
 	if p.in.PointerPressed(0) {
-		if inBar {
+		if inRect(x, y, loopTagRect(ui.Rect{W: w, H: h})) {
+			p.toggleLoop(now, false) // the tag shows it
+		} else if inBar {
 			p.dragging = true
 			p.mute(true)
 			p.idle = now
@@ -1126,28 +1347,7 @@ func (p *player) update() {
 	// Activity is entering the window, or moving more than a few pixels:
 	// a hand resting on a mouse still reports a pixel of movement now and
 	// then, which must not keep the overlay alive.
-	if over {
-		moved := movedFar(x, y, p.anchorX, p.anchorY)
-		if !p.wasOver || moved {
-			p.idle = now
-		}
-		if !p.wasOver || moved || p.anchorX == 0 && p.anchorY == 0 {
-			p.anchorX, p.anchorY = x, y
-		}
-	}
-	p.wasOver = over
-	p.lastX, p.lastY, p.lastW, p.lastH = x, y, w, h
-	target := overlayTarget(over, p.overUI, p.dragging, now.Sub(p.idle))
-	dt := now.Sub(p.overlayAt)
-	if p.overlayAt.IsZero() {
-		dt = 0
-	}
-	p.overlayAt = now
-	previousBar := p.bar
-	p.bar = fadeOverlay(p.bar, target, min(dt, 50*time.Millisecond))
-	if p.bar != previousBar && (p.bar == 0 || p.bar == 1) {
-		logf_("overlay: alpha=%.0f inside=%v controls=%v dragging=%v", p.bar, over, p.overUI, p.dragging)
-	}
+	p.fadeOverlayNow(now, over, x, y, w, h)
 
 	if p.paused || p.eof || !p.ready || p.fileDrag {
 		return
@@ -1186,14 +1386,30 @@ func (p *player) draw(pt *ui.Painter, r ui.Rect) {
 		}
 		if !p.empty {
 			p.raise()
+			p.prepareFolder()
 		}
 		logf_("first frame after %v", time.Since(t0).Round(time.Millisecond))
 	}
 	pt.Fill(r, ui.RGBA(0, 0, 0, 1), 0)
+	now := time.Now()
+	// Whatever is on screen, the toast and the list of keys go over it.
+	defer func() {
+		p.drawToast(pt, r, now)
+		if p.help {
+			p.drawHelp(pt, r)
+		}
+	}()
+
+	if p.photo != nil {
+		p.drawPhoto(pt, r)
+		return
+	}
 
 	if p.empty {
 		if p.endingBM != nil {
 			pt.Image(p.endingBM, r, ui.Cover)
+			// A veil over the blur, so that the words read on any picture.
+			pt.Fill(r, ui.RGBA(0, 0, 0, 0.42), 0)
 		}
 		p.drawEmpty(pt, r)
 		return
@@ -1216,16 +1432,29 @@ func (p *player) draw(pt *ui.Painter, r ui.Rect) {
 		}
 	}
 
+	// Stepping through frames shows the count and nothing else: no bar, no
+	// clock, no metadata over the picture being inspected.
+	if p.stepping {
+		if label := p.frameLabel(); label != "" {
+			const size, off = float32(18), float32(4)
+			lw, lh := pt.MeasureText(0, ui.Span{Text: label, Size: size})
+			drawOutlined(pt, r.X+(r.W-lw)/2, r.Y+r.H-off-lh, label, size,
+				ui.RGBA(255, 255, 255, 0.96), ui.RGBA(0, 0, 0, 0.85), 2)
+		}
+		return
+	}
+
 	if p.bar <= 0 {
 		return
 	}
 	a := p.bar
 	hit := ui.Rect{X: r.X, Y: r.Y + r.H - barHeight, W: r.W, H: barHeight}
 
+	// The top: the file's name, and what it is made of.
+	p.drawTopBar(pt, r, a, p.sourcePath, p.videoInfoSpans(a))
+
 	// A scrim, not a slab: the picture stays visible under the bar, and the
 	// text reads over a white frame.
-	// The scrim stops below the subtitles, which keep a background of
-	// their own: none.
 	pt.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - overlayHeight, W: r.W, H: overlayHeight},
 		ui.LinearGradient{From: ui.RGBA(0, 0, 0, 0), To: ui.RGBA(0, 0, 0, 0.55*a), Angle: 180}, 0)
 
@@ -1241,9 +1470,16 @@ func (p *player) draw(pt *ui.Painter, r ui.Rect) {
 	track := ui.Rect{X: hit.X + inset, Y: cy - th/2, W: hit.W - 2*inset, H: th}
 	pt.Fill(track, ui.RGBA(255, 255, 255, 0.26*a), th/2)
 
-	frac := float64(p.position()) / float64(p.duration())
+	frac := float64(pos) / float64(p.duration())
 	frac = min(max(frac, 0), 1)
 	brand := ui.RGBA(255, 214, 10, 0.95*a)
+	if p.overBar && !p.dragging {
+		// Where a click would land, lighter than what has played.
+		hx := track.X + float32(seekFraction(p.lastX, r.W))*track.W
+		if px := track.X + float32(frac)*track.W; hx > px {
+			pt.Fill(ui.Rect{X: px, Y: track.Y, W: hx - px, H: th}, ui.RGBA(255, 255, 255, 0.22*a), th/2)
+		}
+	}
 	if frac > 0 {
 		pt.Fill(ui.Rect{X: track.X, Y: track.Y, W: float32(frac) * track.W, H: th}, brand, th/2)
 	}
@@ -1253,8 +1489,9 @@ func (p *player) draw(pt *ui.Painter, r ui.Rect) {
 		pt.Fill(ui.Rect{X: x - 4.5, Y: cy - 4.5, W: 9, H: 9}, brand, 4.5)
 	}
 
-	// The clock: elapsed is the lead, the whole is quiet behind it.
-	cur := clock(p.position())
+	// The clock: elapsed is the lead, the whole is quiet behind it. Paused,
+	// two bars stand before it.
+	cur := clock(pos)
 	tot := clock(p.duration())
 	first := []ui.Span{
 		{Text: cur, Size: 15, Weight: 600, Color: ui.RGBA(255, 255, 255, 0.92*a)},
@@ -1263,53 +1500,155 @@ func (p *player) draw(pt *ui.Painter, r ui.Rect) {
 	}
 	tw, thh := pt.MeasureText(0, first...)
 	ty := hit.Y - thh - 10 + (1-a)*6
-	pt.RichText(r.X+(r.W-tw)/2, ty, 0, first...)
-	info := p.info
-	if p.dec != nil && !p.dec.HW() {
-		info.HW = ""
-	}
-	lines, decode := mediaInfoLines(info)
-	for i, line := range lines {
-		spans := []ui.Span{{Text: line, Size: 12, Color: ui.RGBA(255, 255, 255, 0.70*a)}}
-		if i == 1 {
-			// The decode marker sits at the end of the last line, brighter
-			// and bolder so it reads as a tag rather than more metadata.
-			spans = append(spans,
-				ui.Span{Text: "  ·  ", Size: 12, Color: ui.RGBA(255, 255, 255, 0.32*a)},
-				ui.Span{Text: decode, Size: 12, Weight: 600, Color: ui.RGBA(255, 255, 255, 0.92*a)},
-			)
-		}
-		mw, _ := pt.MeasureText(0, spans...)
-		if available := r.W - 2*inset; mw > available && available > 0 {
-			shrink := available / mw
-			for k := range spans {
-				spans[k].Size *= shrink
-			}
-			mw, _ = pt.MeasureText(0, spans...)
-		}
-		pt.RichText(r.X+(r.W-mw)/2, ty-36+float32(i)*17, 0, spans...)
+	cx := r.X + (r.W-tw)/2
+	pt.RichText(cx, ty, 0, first...)
+	if p.paused {
+		drawPauseGlyph(pt, cx-10, ty+thh/2, a)
 	}
 
 	// The volume sits at the right edge, at the clock's baseline.
 	flash := float32(time.Since(p.volAt)) / float32(700*time.Millisecond)
 	flash = min(max(1-flash, 0), 1)
 	vol := fmt.Sprintf("%d%%", int(p.volume*100+0.5))
+	if p.muted {
+		vol = "静音"
+	} else if p.ap == nil {
+		vol = "无音频"
+	}
 	vspan := []ui.Span{{Text: vol, Size: 12, Color: ui.RGBA(255, 255, 255, (0.45+0.45*flash)*a)}}
 	vw, vh := pt.MeasureText(0, vspan...)
 	pt.RichText(r.X+r.W-inset-vw, ty+thh-vh, 0, vspan...)
 
-	// Dragging shows the time the pointer is over.
-	if p.dragging {
-		label := clock(time.Duration(seekFraction(p.lastX, r.W) * float64(p.duration())))
-		span := []ui.Span{{Text: label, Size: 11, Color: ui.RGBA(255, 255, 255, 0.95*a)}}
-		lw, lh := pt.MeasureText(0, span...)
-		bw, bh := lw+18, lh+10
-		bx := float32(p.lastX) - bw/2
-		bx = min(max(bx, r.X+8), r.X+r.W-8-bw)
-		by := hit.Y - overlayHeight
-		pt.Fill(ui.Rect{X: bx, Y: by, W: bw, H: bh}, ui.RGBA(0, 0, 0, 0.62*a), 8)
-		pt.RichText(bx+9, by+5, 0, span...)
+	// The loop tag at the left edge, opposite the volume: a pill that is
+	// filled and yellow while looping, dim and outlined while not.
+	tag := loopTagRect(r)
+	fill, edge, ink := ui.Color{}, ui.RGBA(255, 255, 255, 0.24*a), ui.RGBA(255, 255, 255, 0.52*a)
+	if p.loop {
+		// Filled, like a pressed button: the state reads at a glance.
+		fill, edge, ink = ui.RGBA(255, 214, 10, 0.92*a), ui.RGBA(255, 214, 10, 0.92*a), ui.RGBA(20, 18, 0, 0.92*a)
 	}
+	pt.Fill(tag, fill, tag.H/2)
+	pt.Stroke(tag, edge, tag.H/2, 1)
+	loopSpan := ui.Span{Text: "循环", Size: 11, Weight: 600, Color: ink}
+	lw, lh := pt.MeasureText(0, loopSpan)
+	pt.RichText(tag.X+(tag.W-lw)/2, tag.Y+(tag.H-lh)/2, 0, loopSpan)
+
+	// Over the bar, the time under the pointer: where a click or a drag
+	// goes, above the clock.
+	if p.dragging || p.overBar {
+		label := clock(time.Duration(seekFraction(p.lastX, r.W) * float64(p.duration())))
+		drawTimeTip(pt, r, p.lastX, ty-6, label, a)
+	}
+}
+
+// videoInfoSpans is the right of the top bar: rate, size, bit rates, and
+// whether the GPU or the CPU decodes, which is the decoder at work now, so
+// it reads 软解 after a fallback too.
+func (p *player) videoInfoSpans(a float32) []ui.Span {
+	info := p.info
+	if p.dec != nil && !p.dec.HW() {
+		info.HW = ""
+	}
+	lines, decode := mediaInfoLines(info)
+	dim := ui.RGBA(255, 255, 255, 0.70*a)
+	return []ui.Span{
+		{Text: lines[0] + " · " + lines[1], Size: 12, Color: dim},
+		{Text: "  ·  ", Size: 12, Color: ui.RGBA(255, 255, 255, 0.32*a)},
+		{Text: decode, Size: 12, Weight: 600, Color: ui.RGBA(255, 255, 255, 0.92*a)},
+	}
+}
+
+// loopTagRect is the loop tag at the left edge of the overlay, on the row
+// the clock sits on: one function, so a click lands where the pill is drawn.
+func loopTagRect(r ui.Rect) ui.Rect {
+	const inset, w, h = 20, 46, 18
+	return ui.Rect{X: r.X + inset, Y: r.Y + r.H - barHeight - 28, W: w, H: h}
+}
+
+// inRect reports whether x, y is inside r.
+func inRect(x, y float32, r ui.Rect) bool {
+	return x >= r.X && x <= r.X+r.W && y >= r.Y && y <= r.Y+r.H
+}
+
+// stepInterval is the wait before the next step of a held key: slow at
+// first, so a short hold stays readable, then quicker and quicker as it
+// goes on, up to a step every thirty-third of a second.
+func stepInterval(held time.Duration) time.Duration {
+	if held <= stepHoldDelay {
+		return stepHoldSlow
+	}
+	t := min(float64(held-stepHoldDelay)/float64(stepHoldRamp), 1)
+	return time.Duration(float64(stepHoldSlow) * math.Pow(float64(stepHoldFast)/float64(stepHoldSlow), t))
+}
+
+// frameLength is how long one picture of this file lasts.
+func (p *player) frameLength() time.Duration {
+	if p.info.FPS <= 0 {
+		return 40 * time.Millisecond
+	}
+	return time.Duration(float64(time.Second) / p.info.FPS)
+}
+
+// scanDelta is how far one held step moves the picture: one frame at first,
+// so the motion is easy to follow, then further and further, up to a second
+// of video a step. Skipping the frames between is what makes holding
+// feel fast.
+func scanDelta(held, frame time.Duration) time.Duration {
+	if frame <= 0 {
+		frame = 40 * time.Millisecond
+	}
+	if held <= stepHoldDelay {
+		return frame
+	}
+	t := min(float64(held-stepHoldDelay)/float64(stepHoldRamp), 1)
+	d := min(float64(frame)*(1+29*t*t), float64(stepScanMax))
+	return time.Duration(d)
+}
+
+// scanStep moves the picture by d, whichever way the held key points: the
+// frames in between are skipped on purpose.
+func (p *player) scanStep(backward bool, d time.Duration) {
+	if p.dec == nil || p.empty {
+		return
+	}
+	p.setPaused(true)
+	p.stepping = true
+	from := p.shownPTS
+	target := from + max(d, time.Millisecond)
+	if backward {
+		target = from - d
+	}
+	f, err := p.dec.SeekTo(max(target, 0))
+	p.stepTo(f, err, from, "scan")
+}
+
+// frameLabel is "12 / 32" while stepping: the picture on screen counted by
+// its position in the track. Exact for constant-rate video, close for the
+// rest. Empty when the file says nothing about its rate.
+func (p *player) frameLabel() string {
+	total := p.info.Frames
+	if total <= 0 && p.info.FPS > 0 && p.info.Duration > 0 {
+		total = int(math.Round(p.info.Duration.Seconds() * p.info.FPS))
+	}
+	if total <= 0 || p.info.FPS <= 0 {
+		return ""
+	}
+	// Counted from the file's first picture: a transport stream or a file
+	// with an edit list starts at a timestamp that is not zero, and the
+	// first frame has to read 1 all the same.
+	n := int(math.Round((p.shownPTS-p.firstPTS).Seconds()*p.info.FPS)) + 1
+	return fmt.Sprintf("%d / %d", min(max(n, 1), total), total)
+}
+
+// drawOutlined writes s at x, y in color, over an outline of edge color:
+// what makes the frame count readable on any picture.
+func drawOutlined(pt *ui.Painter, x, y float32, s string, size float32, col, edge ui.Color, outline float32) {
+	for i := 0; i < 8; i++ {
+		angle := float64(i) * math.Pi / 4
+		dx, dy := float32(math.Cos(angle))*outline, float32(math.Sin(angle))*outline
+		pt.Text(x+dx, y+dy, s, size, edge)
+	}
+	pt.Text(x, y, s, size, col)
 }
 
 // overlayTarget says whether the overlay shows: over the UI, while dragging,
@@ -1328,6 +1667,36 @@ func fadeOverlay(alpha, target float32, dt time.Duration) float32 {
 		return min(target, alpha+float32(dt)/float32(120*time.Millisecond))
 	}
 	return max(target, alpha-float32(dt)/float32(220*time.Millisecond))
+}
+
+// fadeOverlayNow moves the overlay towards where it belongs this frame:
+// shown after activity, and while the pointer rests on it or a drag runs.
+func (p *player) fadeOverlayNow(now time.Time, over bool, x, y, w, h float32) {
+	if over {
+		moved := movedFar(x, y, p.anchorX, p.anchorY)
+		if !p.wasOver || moved {
+			p.idle = now
+		}
+		if !p.wasOver || moved || p.anchorX == 0 && p.anchorY == 0 {
+			p.anchorX, p.anchorY = x, y
+		}
+	}
+	p.wasOver = over
+	p.lastX, p.lastY, p.lastW, p.lastH = x, y, w, h
+	// A paused video keeps its overlay while the pointer is in the window:
+	// the clock and the bar say where it stopped.
+	pausedVideo := p.paused && p.photo == nil && !p.empty && !p.stepping
+	target := overlayTarget(over, p.overUI || pausedVideo, p.dragging || p.panning, now.Sub(p.idle))
+	dt := now.Sub(p.overlayAt)
+	if p.overlayAt.IsZero() {
+		dt = 0
+	}
+	p.overlayAt = now
+	previousBar := p.bar
+	p.bar = fadeOverlay(p.bar, target, min(dt, 50*time.Millisecond))
+	if p.bar != previousBar && (p.bar == 0 || p.bar == 1) {
+		logf_("overlay: alpha=%.0f inside=%v controls=%v dragging=%v", p.bar, over, p.overUI, p.dragging || p.panning)
+	}
 }
 
 func seekFraction(x, width float32) float64 {
@@ -1351,31 +1720,37 @@ func (p *player) drawEmpty(pt *ui.Painter, r ui.Rect) {
 		dst := ui.Rect{X: r.X + (r.W-d)/2, Y: r.Y + r.H/2 - d/2 - 58, W: d, H: d}
 		pt.ImageRegion(p.iconBmp, ui.Rect{}, dst, ui.ImageOptions{Tint: ui.RGBA(255, 255, 255, 0.25)})
 	}
-	title := []ui.Span{{Text: "把视频拖到这里", Size: 17, Color: ui.RGBA(255, 255, 255, 0.62)}}
-	formats := []ui.Span{{Text: "MP4 · MKV · AVI · WebM · TS · WMV · MOV · FLV",
+	title := []ui.Span{{Text: "把视频或图片拖到这里", Size: 17, Color: ui.RGBA(255, 255, 255, 0.62)}}
+	formats := []ui.Span{{Text: "MP4 · MKV · AVI · WebM · TS · WMV · MOV · FLV · PNG · JPG · WebP · GIF · ICO · SVG",
 		Size: 12, Color: ui.RGBA(255, 255, 255, 0.30)}}
 	if p.bm != nil {
-		title[0].Text = "播放结束，把视频拖到这里"
+		title[0].Text = "播放结束，把视频或图片拖到这里"
 		title[0].Size *= 1.5
-		formats[0].Size *= 1.5
 		title[0].Weight = 700
-		formats[0].Weight = 700
 		title[0].Color = ui.RGBA(228, 230, 233, 1)
-		formats[0].Color = ui.RGBA(228, 230, 233, 1)
 	}
 	tw, th := pt.MeasureText(0, title...)
-	fw, _ := pt.MeasureText(0, formats...)
+	fw, fh := pt.MeasureText(0, formats...)
 	ty := r.Y + r.H/2 + 18
 	pt.RichText(r.X+(r.W-tw)/2, ty, 0, title...)
 	textY := ty + th + 10
 	if p.bm != nil {
+		// The screen a video ends on says what to do next, and leaves out
+		// the list of formats a first start shows.
 		replay := title[0]
 		replay.Text = "按空格键重新播放"
-		rw, rh := pt.MeasureText(0, replay)
+		if l := p.list; l.matches(p.sourcePath, kindVideo) && len(l.paths) > 1 {
+			replay.Text += "，PgUp / PgDn 换一个"
+		}
+		replay.Size, replay.Weight = 18, 600
+		rw, _ := pt.MeasureText(0, replay)
 		pt.RichText(r.X+(r.W-rw)/2, textY, 0, replay)
-		textY += rh + 10
+		return
 	}
 	pt.RichText(r.X+(r.W-fw)/2, textY, 0, formats...)
+	hint := ui.Span{Text: "F1 查看快捷键", Size: 12, Color: ui.RGBA(255, 255, 255, 0.22)}
+	hw, _ := pt.MeasureText(0, hint)
+	pt.RichText(r.X+(r.W-hw)/2, textY+fh+18, 0, hint)
 }
 
 func (p *player) view(c *ui.Context) {
@@ -1417,6 +1792,7 @@ func (p *player) paint(pt *ui.Painter, r ui.Rect) {
 		pt.AnimationFrame()
 	} else {
 		p.armFade()
+		p.armPhotoTick()
 	}
 }
 
@@ -1425,7 +1801,16 @@ func (p *player) animating() bool {
 	if p.fileDrag {
 		return false // let the drag image move about freely
 	}
-	if p.dragging {
+	if a := p.toastAlpha(time.Now()); a > 0 {
+		return true
+	}
+	if p.photo != nil {
+		if p.panning || p.zoom != p.zoomTarget || time.Now().Before(p.nudgeUntil) {
+			return true
+		}
+		return p.bar > 0.001 && p.bar < 0.999
+	}
+	if p.dragging || p.stepHeld {
 		return true
 	}
 	if p.bar > 0.001 && p.bar < 0.999 {
@@ -1475,25 +1860,15 @@ func (p *player) reset() {
 			logf_("ending picture: %v", err)
 		}
 	}
-	if p.dec != nil {
-		p.dec.Close()
-		p.dec = nil
-	}
-	if p.ap != nil {
-		p.ap.Close()
-		p.ap = nil
-	}
-	if p.ad != nil {
-		p.ad.Close()
-		p.ad = nil
-	}
-	p.pending, p.subs = nil, nil
-	p.embedded, p.subBmp, p.subBmpAt = nil, nil, ""
+	p.closeMedia()
+	p.photo = nil
+	p.zoom, p.zoomTarget, p.panning = 0, 0, false
 	p.empty, p.eof, p.paused = true, false, false
 	p.eofAt = time.Time{}
 	p.bar, p.shown, p.dropped = 0, 0, 0
 	p.base, p.started = 0, time.Now()
 	p.lateAudio = false
+	p.stepping = false
 	if p.full {
 		p.toggleFullscreen()
 	}
@@ -1501,6 +1876,7 @@ func (p *player) reset() {
 		p.win.SetContentSize(emptyW, emptyH)
 		p.keepOnScreen()
 	}
+	p.setTitle()
 	logf_("reset to empty")
 }
 
@@ -1670,11 +2046,6 @@ func (p *player) drawEmbedded(pt *ui.Painter, r ui.Rect, ev decoder.SubtitleEven
 		pt.Text(x, y, line, size, tint)
 		y += heights[i] + gap
 	}
-}
-
-func (p *player) drawCentered(pt *ui.Painter, r ui.Rect, s string, size float32, c ui.Color) {
-	tw, th := pt.MeasureText(0, ui.Span{Text: s, Size: size, Color: c})
-	pt.Text(r.X+(r.W-tw)/2, r.Y+(r.H-th)/2, s, size, c)
 }
 
 // clock formats d as m:ss, or h:mm:ss when it is an hour or longer.

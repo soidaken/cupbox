@@ -50,6 +50,7 @@ typedef struct {
     int vpW, vpH; // the input size vp was made for
     int64_t durationMs;
     double fps;
+    int frameCount; // frames in the video track, 0 when the file does not say
     int64_t videoBitRate, audioBitRate;
     int hasAudio;
     int draining; // codec flushed, only buffered frames left
@@ -563,6 +564,13 @@ static int cd_open(const char *path, int wantHW, cd_t **out, char *err, int errl
     AVRational fr = st->avg_frame_rate;
     if (fr.num <= 0 || fr.den <= 0) fr = av_guess_frame_rate(c->fc, st, NULL);
     if (fr.num > 0 && fr.den > 0) c->fps = av_q2d(fr);
+    // The track's own count is the honest one: a container may run longer
+    // than its pictures, as the test clips do.
+    if (st->nb_frames > 0) {
+        c->frameCount = (int)st->nb_frames;
+    } else if (c->fps > 0 && c->durationMs > 0) {
+        c->frameCount = (int)((double)c->durationMs / 1000.0 * c->fps + 0.5);
+    }
     c->videoBitRate = st->codecpar->bit_rate;
     int audio = av_find_best_stream(c->fc, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
     c->hasAudio = audio >= 0;
@@ -815,6 +823,7 @@ func Open(path string) (*Decoder, Info, error) {
 		VideoBitRate: int64(c.videoBitRate),
 		AudioBitRate: int64(c.audioBitRate),
 		HasAudio:     c.hasAudio != 0,
+		Frames:       int(c.frameCount),
 	}
 	for i := range d.bufs {
 		d.bufs[i] = make([]byte, d.info.Width*d.info.Height*4)

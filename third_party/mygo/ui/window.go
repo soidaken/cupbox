@@ -224,6 +224,10 @@ const wideHold = 2 * time.Second
 // its frames took (platform.IdleSurface). The next frame draws whole.
 const frameIdle = 2 * time.Second
 
+// lateGPUDelay is how long MYGO_GPU=lateGPU draws in memory before the GPU
+// renderer is made.
+const lateGPUDelay = 150 * time.Millisecond
+
 func (h *windowHost) refreshRate() float32 { return float32(h.conn.Surface.RefreshRate()) }
 
 func (h *windowHost) occluded() bool {
@@ -392,6 +396,20 @@ func (h *windowHost) makeGPU() {
 	h.gpuTried, h.retryAt = true, time.Time{}
 	n := h.conn.Surface.Native()
 	if os.Getenv("MYGO_GPU") == "0" || n == (platform.SurfaceNative{}) {
+		return
+	}
+	// MYGO_GPU=late draws the first frames in memory and makes the renderer
+	// a moment later: a window then shows its first picture at once,
+	// instead of waiting for the driver to make the device. Cupbox asks
+	// for it when it opens a still picture.
+	if !retry && os.Getenv("MYGO_GPU") == "lateGPU" {
+		h.retryAt = time.Now().Add(lateGPUDelay)
+		// Ask for the frame that takes the GPU: an animation loop paused
+		// because the window is not shown would otherwise leave the window
+		// drawing in memory for good.
+		if h.conn.Invalidate != nil {
+			time.AfterFunc(lateGPUDelay, h.conn.Invalidate)
+		}
 		return
 	}
 	r, err := newGPU(n)

@@ -19,6 +19,9 @@ type input struct {
 
 	wheelX, wheelY float32
 
+	// mods are the modifier keys held at the last event.
+	mods ui.Modifiers
+
 	w, h float32
 }
 
@@ -33,6 +36,10 @@ func newInput() *input {
 // handle takes an event from the window and reports whether the player
 // used it.
 func (in *input) handle(ev ui.InputEvent) bool {
+	switch ev.Kind {
+	case ui.InputKeyDown, ui.InputKeyUp, ui.InputScroll, ui.InputPointerDown, ui.InputPointerUp:
+		in.mods = ev.Mods
+	}
 	switch ev.Kind {
 	case ui.InputKeyDown, ui.InputKeyUp:
 		k := ev.PhysicalKey
